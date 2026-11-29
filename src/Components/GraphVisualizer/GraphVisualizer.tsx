@@ -1,23 +1,36 @@
 import cytoscape from 'cytoscape';
 import styled from '@emotion/styled';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BHLayout, indexEdges, layoutMetrics, type FRLayout, type IndexedEdge } from 'Graph';
+import {
+    CompoundQualityMetric,
+    MonteCarloLayout,
+    indexEdges,
+    layoutMetrics,
+    qualityMetric,
+    type IndexedEdge,
+    type IterativeLayout,
+    type MetricResult,
+} from 'Graph';
 import { Vec2D } from 'Utils';
-import { colors, fonts, glass, radius, accentGradient } from './theme';
-import { Button, IconButton, Kbd, Select, Slider } from './controls';
-import { ControlPanel } from './ControlPanel';
+import { colors, fonts, glass, radius, accentGradient } from '../UI/theme';
+import { Button, IconButton, Kbd, Select, Slider, type ParamSpec } from '../UI/controls';
+import { ControlPanel } from './Panel/ControlPanel';
+import type { MetricRecords } from './Panel/MetricsPanel';
 import {
     defaultMetricSettings,
+    dueMetricIds,
     liveMetricIds,
-    type MetricRecords,
+    qualityFor,
     type MetricSettings,
-} from './MetricsPanel';
-import { StatsHud, type SelectedNode, type SimStats, type SimStatus } from './StatsHud';
-import { coloringOption, computeNodeScores, isDynamicColoring, type NodeScores } from './nodeColoring';
-import type { ScoreLegend } from './NodeColoringSection';
-import { buildStylesheet } from './graphStyle';
-import { PerfMeter } from './PerfMeter';
-import { createPerfCounters } from './perf';
+} from './Panel/metricSchedule';
+import { StatsHud, type SelectedNode, type SimStats, type SimStatus } from './Overlays/StatsHud';
+import { coloringOption, computeNodeScores, isDynamicColoring, type NodeScores } from './Styling/nodeColoring';
+import type { ScoreLegend } from './Panel/NodeColoringSection';
+import { buildStylesheet } from './Styling/graphStyle';
+import { PerfMeter } from './Overlays/PerfMeter';
+import { createPerfCounters } from './Overlays/perf';
+import { SpeedControl } from './Playback/SpeedControl';
+import { DEFAULT_SPEED, PlaybackClock, PositionInterpolator, stepSpeed } from './Playback/playback';
 import {
     CheckIcon,
     FastForwardIcon,
@@ -31,10 +44,12 @@ import {
     SparkIcon,
     StepIcon,
     ZapIcon,
-} from './icons';
+} from '../UI/icons';
 import {
     applyLayoutParams,
     createLayout,
+    layoutMatches,
+    switchLayout,
     defaultDisplayParams,
     defaultLayoutParams,
     generateGraph,
@@ -42,7 +57,6 @@ import {
     type DisplayParams,
     type GraphType,
     type LayoutParams,
-    type ParamSpec,
 } from './params';
 
 /*
@@ -286,6 +300,7 @@ const idleStats: SimStats = {
     stepSize: 0,
     stale: 0,
     stalePatience: 0,
+    details: {},
 };
 
 const GraphVisualizer = () => {
@@ -308,7 +323,7 @@ const GraphVisualizer = () => {
     */
     const containerRef = useRef<HTMLDivElement | null>(null);
     const cyRef = useRef<cytoscape.Core | null>(null);
-    const layoutRef = useRef<FRLayout | null>(null);
+    const layoutRef = useRef<IterativeLayout | null>(null);
     // cytoscape nodes aligned by index with layout.nodeList
     const cyNodesRef = useRef<cytoscape.NodeSingular[]>([]);
     const indexByIdRef = useRef(new Map<string, number>());
@@ -322,6 +337,12 @@ const GraphVisualizer = () => {
     const lastScoreAtRef = useRef(-Infinity);
     const lastScoreMsRef = useRef(0);
     const perfRef = useRef(createPerfCounters());
+    // Playback speed: whole iterations per frame, with drawing interpolated
+    // between iterations so slow motion stays smooth
+    const [speed, setSpeed] = useState(DEFAULT_SPEED);
+    const speedRef = useRef(speed);
+    const clockRef = useRef(new PlaybackClock());
+    const interpRef = useRef(new PositionInterpolator());
 
     /*
         METRICS
@@ -332,7 +353,6 @@ const GraphVisualizer = () => {
     const metricRecordsRef = useRef<MetricRecords>({});
     // Edges as index pairs into layout.nodeList, built once per graph
     const edgePairsRef = useRef<IndexedEdge[]>([]);
-    const lastMetricIterationRef = useRef(0);
 
     useEffect(() => {
         metricSettingsRef.current = metricSettings;
@@ -346,11 +366,20 @@ const GraphVisualizer = () => {
     useEffect(() => {
         displayRef.current = display;
     }, [display]);
+    useEffect(() => {
+        speedRef.current = speed;
+    }, [speed]);
 
     /*
         HELPERS
     */
-    const syncPositions = useCallback(() => {
+    /**
+     * Draw the layout's positions. With `alpha`, draw nodes that far between
+     * their positions before and after the last iteration (smooth playback).
+     * Without it, draw the current positions and restart interpolation from
+     * them, e.g. after a kick or a reset.
+     */
+    const syncPositions = useCallback((alpha?: number) => {
         const cy = cyRef.current;
         const layout = layoutRef.current;
         if (!cy || !layout) return;
@@ -358,10 +387,16 @@ const GraphVisualizer = () => {
         const nodes = layout.nodeList;
         const cyNodes = cyNodesRef.current;
         const grabbed = grabbedRef.current;
+        const interp = interpRef.current;
+        if (alpha === undefined) {
+            interp.capture(nodes);
+            clockRef.current.reset();
+        }
+        const t = alpha ?? 1;
         cy.batch(() => {
             for (let i = 0; i < nodes.length; i++) {
                 if (!grabbed.has(i)) {
-                    cyNodes[i].position({ x: nodes[i].r.x, y: nodes[i].r.y });
+                    cyNodes[i].position(interp.at(i, nodes[i].r, t, nodes.length));
                 }
             }
         });
@@ -438,6 +473,7 @@ const GraphVisualizer = () => {
                 stepSize: layout.stepSize,
                 stale: layout.staleIterations,
                 stalePatience: layout.maxStaleIterations,
+                details: layout.details,
             });
             setHistory(historyRef.current.slice());
             setSelected(readSelected());
@@ -454,33 +490,77 @@ const GraphVisualizer = () => {
         }
     }, []);
 
-    /** Evaluate the given metrics (all by default) on the current positions */
-    const computeMetrics = useCallback((ids?: readonly string[]) => {
-        const layout = layoutRef.current;
-        if (!layout) return;
-
-        // The layout's live nodes satisfy the metric input directly
-        const input = { nodes: layout.nodeList, edges: edgePairsRef.current };
-        const records = { ...metricRecordsRef.current };
-        for (const metric of layoutMetrics) {
-            if (ids !== undefined && !ids.includes(metric.id)) continue;
-            const result = metric.evaluate(input);
-            const previous = records[metric.id]?.history ?? [];
-            records[metric.id] = {
-                result,
-                iteration: layout.iteration,
-                history: [...previous.slice(-(METRIC_HISTORY - 1)), result.value],
-            };
+    /**
+     * Recombine the overall quality from the latest result of each metric
+     * (computed on their own schedules), appending to its history if asked
+     */
+    const withQuality = useCallback((records: Record<string, MetricRecords[string]>, append: boolean) => {
+        const results: Record<string, MetricResult | undefined> = {};
+        for (const metric of layoutMetrics) results[metric.id] = records[metric.id]?.result;
+        const combined = qualityFor(metricSettingsRef.current).combine(results);
+        if (!combined) {
+            delete records[qualityMetric.id];
+            return records;
         }
-        metricRecordsRef.current = records;
-        lastMetricIterationRef.current = layout.iteration;
-        setMetricRecords(records);
+        const result = CompoundQualityMetric.toResult(combined);
+        const previous = records[qualityMetric.id];
+        const history = previous?.history ?? [];
+        records[qualityMetric.id] = {
+            result,
+            iteration: layoutRef.current?.iteration ?? 0,
+            history: append ? [...history.slice(-(METRIC_HISTORY - 1)), result.value] : history.length > 0 ? [...history.slice(0, -1), result.value] : [result.value],
+        };
+        return records;
     }, []);
+
+    /** Evaluate the given metrics (all by default) on the current positions */
+    const computeMetrics = useCallback(
+        (ids?: readonly string[]) => {
+            const layout = layoutRef.current;
+            if (!layout) return;
+
+            // The layout's live nodes satisfy the metric input directly
+            const input = { nodes: layout.nodeList, edges: edgePairsRef.current };
+            const records = { ...metricRecordsRef.current };
+            for (const metric of layoutMetrics) {
+                if (ids !== undefined && !ids.includes(metric.id)) continue;
+                const result = metric.evaluate(input);
+                const previous = records[metric.id]?.history ?? [];
+                records[metric.id] = {
+                    result,
+                    iteration: layout.iteration,
+                    history: [...previous.slice(-(METRIC_HISTORY - 1)), result.value],
+                };
+            }
+            metricRecordsRef.current = withQuality(records, true);
+            setMetricRecords(metricRecordsRef.current);
+        },
+        [withQuality]
+    );
 
     const clearMetrics = useCallback(() => {
         metricRecordsRef.current = {};
-        lastMetricIterationRef.current = 0;
         setMetricRecords({});
+    }, []);
+
+    /*
+        MONTE CARLO REGION
+    */
+    const regionKeyRef = useRef('');
+    /** Outline the region a Monte Carlo trial is perturbing */
+    const syncRegion = useCallback(() => {
+        const cy = cyRef.current;
+        const layout = layoutRef.current;
+        if (!cy) return;
+        const region = layout instanceof MonteCarloLayout ? layout.region : [];
+        const key = layout instanceof MonteCarloLayout ? `${layout.proposals}:${region.length}` : '';
+        if (key === regionKeyRef.current) return;
+        regionKeyRef.current = key;
+        const cyNodes = cyNodesRef.current;
+        cy.batch(() => {
+            cy.nodes('.mc-region').removeClass('mc-region');
+            for (const i of region) cyNodes[i]?.addClass('mc-region');
+        });
     }, []);
 
     /*
@@ -533,6 +613,7 @@ const GraphVisualizer = () => {
             if (!cy) return;
 
             const layout = createLayout(generateGraph(type, n), layoutParamsRef.current);
+            if (layout instanceof MonteCarloLayout) layout.objective = qualityFor(metricSettingsRef.current);
             layout.initialize();
             layoutRef.current = layout;
 
@@ -617,6 +698,7 @@ const GraphVisualizer = () => {
                 const { x, y } = e.target.position();
                 node.r = new Vec2D([x, y]);
                 node.v = new Vec2D();
+                interpRef.current.hold(i!, x, y);
             }
         });
         cy.on('free', 'node', (e) => {
@@ -669,20 +751,26 @@ const GraphVisualizer = () => {
         const current = layoutRef.current;
         if (!current) return;
 
-        // Switch algorithm mid-run, carrying positions and state across
-        const wantsBH = layoutParams.algorithm === 'bh';
-        if (wantsBH !== current instanceof BHLayout) {
-            const graph = current.snapshot();
-            const next = createLayout(graph, layoutParams);
-            next.copyStateFrom(current);
+        // Switch algorithm mid-run, carrying positions (and state, where the
+        // algorithms share it) across
+        if (!layoutMatches(current, layoutParams)) {
+            const next = switchLayout(current, current.snapshot(), layoutParams);
+            if (next instanceof MonteCarloLayout) next.objective = qualityFor(metricSettingsRef.current);
             layoutRef.current = next;
+            syncRegion();
             return;
         }
 
         applyLayoutParams(current, layoutParams);
         // A parameter change can un-converge the layout
         current.wake();
-    }, [layoutParams]);
+    }, [layoutParams, syncRegion]);
+
+    // Monte Carlo optimizes the overall quality as configured in the metrics panel
+    useEffect(() => {
+        const layout = layoutRef.current;
+        if (layout instanceof MonteCarloLayout) layout.objective = qualityFor(metricSettings);
+    }, [metricSettings]);
 
     useEffect(() => {
         cyRef.current?.style(buildStylesheet(display, degreeRangeRef.current));
@@ -697,28 +785,28 @@ const GraphVisualizer = () => {
         if (mode === 'idle') return;
 
         let raf = 0;
-        let lastFrame = 0;
+        const clock = clockRef.current;
+        const interp = interpRef.current;
         const startIteration = layoutRef.current?.iteration ?? 0;
 
         const stop = (status: SimStatus) => {
             setMode('idle');
             // One final measurement of where the layout came to rest
             if (metricSettingsRef.current.live) computeMetrics(liveMetricIds(metricSettingsRef.current));
+            // Draw where the layout actually stopped, not one iteration behind
+            syncPositions();
+            syncRegion();
             refreshNodeScores();
             publish(status);
             if (status !== 'idle') fit();
         };
 
-        const frame = (t: number) => {
+        const frame = () => {
             raf = requestAnimationFrame(frame);
             const layout = layoutRef.current;
             if (!layout) return;
 
             const p = layoutParamsRef.current;
-            if (mode !== 'solving' && p.frameDelay > 0 && t - lastFrame < p.frameDelay) {
-                return;
-            }
-            lastFrame = t;
 
             // Physics
             const iterationsBefore = layout.iteration;
@@ -730,11 +818,19 @@ const GraphVisualizer = () => {
                 } while (
                     !converged &&
                     performance.now() - start < SOLVE_BUDGET_MS &&
-                    layout.iteration - startIteration < p.maxIterations
+                    layout.iteration - startIteration < layout.iterationBudget
                 );
             } else {
-                converged = layout.advanceBy(p.stepsPerFrame);
+                // Iterations due at the playback speed. The positions before
+                // the last one are kept so drawing can glide towards it.
+                const due = clock.tick(p.stepsPerFrame, speedRef.current);
+                converged = due > 1 && layout.advanceBy(due - 1);
+                if (due > 0) {
+                    interp.capture(layout.nodeList);
+                    if (!converged) converged = layout.advanceBy(1);
+                }
             }
+            const stepped = layout.iteration !== iterationsBefore;
             const layoutMs = performance.now() - start;
             const runIterations = layout.iteration - startIteration;
 
@@ -743,25 +839,33 @@ const GraphVisualizer = () => {
                 const { x, y } = cyNodesRef.current[i].position();
                 layout.nodeList[i].r = new Vec2D([x, y]);
                 layout.nodeList[i].v = new Vec2D();
+                interp.hold(i, x, y);
             }
 
             // Render
             const renderStart = performance.now();
-            syncPositions();
+            if (mode === 'solving') syncPositions();
+            else syncPositions(clock.fraction);
             if (displayRef.current.autoFit) fit();
             const perf = perfRef.current;
             perf.simFrames++;
             perf.layoutMs += layoutMs;
             perf.renderMs += performance.now() - renderStart;
             perf.iterations += layout.iteration - iterationsBefore;
-            recordEnergy();
+            if (stepped) {
+                recordEnergy();
+                maybeRefreshNodeScores();
+            }
 
-            maybeRefreshNodeScores();
+            syncRegion();
 
-            // Live metrics. abs() also catches the iteration count resetting.
+            // Live metrics, each on its own schedule
             const metrics = metricSettingsRef.current;
-            if (metrics.live && Math.abs(layout.iteration - lastMetricIterationRef.current) >= metrics.interval) {
-                computeMetrics(liveMetricIds(metrics));
+            if (metrics.live && stepped) {
+                const last: Record<string, number | undefined> = {};
+                for (const metric of layoutMetrics) last[metric.id] = metricRecordsRef.current[metric.id]?.iteration;
+                const due = dueMetricIds(metrics, last, layout.iteration);
+                if (due.length > 0) computeMetrics(due);
             }
 
             // Stopping
@@ -769,7 +873,7 @@ const GraphVisualizer = () => {
                 if (converged) layout.wake();
             } else {
                 if (converged) return stop('converged');
-                if (runIterations >= p.maxIterations) return stop('limit');
+                if (runIterations >= layout.iterationBudget) return stop('limit');
             }
 
             publish(mode);
@@ -778,7 +882,7 @@ const GraphVisualizer = () => {
         layoutRef.current?.wake();
         raf = requestAnimationFrame(frame);
         return () => cancelAnimationFrame(raf);
-    }, [mode, fit, publish, recordEnergy, syncPositions, computeMetrics, refreshNodeScores, maybeRefreshNodeScores]);
+    }, [mode, fit, publish, recordEnergy, syncPositions, computeMetrics, refreshNodeScores, maybeRefreshNodeScores, syncRegion]);
 
     /*
         ACTIONS
@@ -851,8 +955,7 @@ const GraphVisualizer = () => {
     const reheat = useCallback(() => {
         const layout = layoutRef.current;
         if (!layout) return;
-        layout.stepSize = layout.initStepSize;
-        layout.wake();
+        layout.reheat();
         publish(mode);
     }, [mode, publish]);
 
@@ -867,11 +970,18 @@ const GraphVisualizer = () => {
     const updateMetricSettings = useCallback(
         (patch: Partial<MetricSettings>) => {
             const next = { ...metricSettingsRef.current, ...patch };
+            metricSettingsRef.current = next;
             setMetricSettings(next);
             // Show values straight away when live updates are switched on
-            if (patch.live) computeMetrics(liveMetricIds(next));
+            if (patch.live) {
+                computeMetrics(liveMetricIds(next));
+            } else if (patch.weights || patch.excluded) {
+                // Reweigh the quality from the results already computed
+                metricRecordsRef.current = withQuality({ ...metricRecordsRef.current }, false);
+                setMetricRecords(metricRecordsRef.current);
+            }
         },
-        [computeMetrics]
+        [computeMetrics, withQuality]
     );
     /** Manual compute from the panel: one metric, or all of them */
     const computeFromPanel = useCallback(
@@ -924,6 +1034,8 @@ const GraphVisualizer = () => {
                 r: shuffle,
                 h: reheat,
                 p: () => setPanelOpen((o) => !o),
+                '[': () => setSpeed((v) => stepSpeed(v, -1)),
+                ']': () => setSpeed((v) => stepSpeed(v, 1)),
             };
             const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
             if (action) {
@@ -983,6 +1095,7 @@ const GraphVisualizer = () => {
                 <span><Kbd>S</Kbd> step</span>
                 <span><Kbd>Enter</Kbd> solve</span>
                 <span><Kbd>K</Kbd> kick</span>
+                <span><Kbd>[</Kbd> <Kbd>]</Kbd> speed</span>
                 <span><Kbd>H</Kbd> reheat</span>
                 <span><Kbd>F</Kbd> fit</span>
                 <span><Kbd>P</Kbd> panel</span>
@@ -995,6 +1108,7 @@ const GraphVisualizer = () => {
                 edges={counts.edges}
                 selected={selected}
                 metrics={metricRecords}
+                metricsLive={metricSettings.live}
             />
 
             <Dock role="toolbar" aria-label="Playback">
@@ -1055,6 +1169,8 @@ const GraphVisualizer = () => {
                 <IconButton type="button" onClick={fit} title="Fit to view (F)" aria-label="Fit to view">
                     <FitIcon />
                 </IconButton>
+                <Divider />
+                <SpeedControl speed={speed} dim={mode === 'solving'} onChange={setSpeed} />
                 <Divider />
                 <IconButton
                     type="button"

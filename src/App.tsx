@@ -1,4 +1,4 @@
-import GraphVisualizer from './Components/GraphVisualizer/GraphVisualizer';
+import GraphVisualizer from './Components/GraphVisualizer';
 
 function App() {
     return <GraphVisualizer />;

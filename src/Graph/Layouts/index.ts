@@ -1,7 +1,12 @@
-export * from './ForceDirected/BHLayout';
+export * from './ForceDirected/BarnesHut/BHLayout';
 export * from './ForceDirected/ForceDirectedLayout';
 export * from './ForceDirected/FRLayout';
 export * from './ForceDirected/SpringLayout';
-export * from './ForceDirected/QuadTree';
+export * from './ForceDirected/BarnesHut/QuadTree';
 export * from './GraphLayout';
-export * from './_GraphLayout';
+export * from './IterativeLayout';
+export * from './Legacy/_GraphLayout';export * from './Spectral/SpectralLayout';
+export * from './Spectral/LaplacianLayout';
+export * from './Spectral/DegreeNormalizedLayout';
+export * from './ForceDirected/MonteCarlo/MonteCarloLayout';
+export * from './ForceDirected/MonteCarlo/NodeTargeting';
