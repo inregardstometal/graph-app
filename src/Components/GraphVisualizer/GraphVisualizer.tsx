@@ -1,17 +1,43 @@
 import styled from '@emotion/styled';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Graph, HierarchySpec } from 'Graph';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+    formatNames,
+    getCoarseningAlgorithm,
+    parseGraphFile,
+    unknownStability,
+    type Attributes,
+    type Graph,
+    type HierarchySpec,
+    type ParsedGraph,
+} from 'Graph';
 import { colors, fonts, glass, radius, accentGradient } from '../UI/theme';
-import { Button, IconButton, Kbd, Select, Slider, type ParamSpec } from '../UI/controls';
+import { IconButton } from '../UI/controls';
 import { ControlPanel } from './Panel/ControlPanel';
 import { defaultMetricSettings, type MetricSettings } from './Panel/metricSchedule';
 import { StatsHud, type SelectedNode, type SimStats } from './Overlays/StatsHud';
 import { coloringOption, type NodeScores } from './Styling/nodeColoring';
 import type { ScoreLegend } from './Panel/NodeColoringSection';
 import { createView } from './Rendering/createView';
-import type { GraphView, RendererKind, ViewEvents, ViewGraph } from './Rendering/GraphView';
+import { autoNodeSize } from './Rendering/nodeSizing';
+import { levelOverlay, visibleLevel, type LevelOverlay } from './Rendering/levelOverlay';
+import type { ContextTarget, GraphView, RendererKind, ViewEvents, ViewGraph } from './Rendering/GraphView';
 import { PerfMeter } from './Overlays/PerfMeter';
 import { GroupBar } from './Overlays/GroupBar';
+import { NodeInspector, type Inspection } from './Overlays/NodeInspector';
+import { labelOf, leavesOf, propertyRows, summarizeAttributes } from './Overlays/inspect';
+import { GraphContextMenu, type GraphMenuActions } from './Overlays/GraphContextMenu';
+import { MenuBar, type MenuDef } from './Toolbar/MenuBar';
+import {
+    CoarsenMenu,
+    GraphMenu,
+    ShortcutsMenu,
+    SimulationMenu,
+    ViewMenu,
+    transportOptions,
+    type DatasetInfo,
+    type LastCoarsening,
+} from './Toolbar/menus';
+import { rendererOptions } from './Rendering/createView';
 import { createPerfCounters } from './Overlays/perf';
 import { SpeedControl } from './Playback/SpeedControl';
 import { DEFAULT_SPEED, SnapshotInterpolator, playbackRate, stepSpeed } from './Playback/playback';
@@ -76,7 +102,7 @@ const Canvas = styled.div`
 
 const LeftColumn = styled.div`
     position: absolute;
-    top: 16px;
+    top: 76px;
     left: 16px;
     width: 300px;
     display: flex;
@@ -85,45 +111,44 @@ const LeftColumn = styled.div`
     z-index: 10;
 `;
 
-const Brand = styled.div`
-    ${glass}
-    padding: 16px;
-`;
-
 const Title = styled.div`
     display: flex;
     align-items: center;
-    gap: 10px;
-    margin-bottom: 16px;
+    gap: 9px;
+    padding: 0 8px 0 2px;
 
     .logo {
         display: grid;
         place-items: center;
-        width: 34px;
-        height: 34px;
-        border-radius: 10px;
+        width: 30px;
+        height: 30px;
+        border-radius: 50%;
         background: ${accentGradient};
         color: #0b0d18;
         box-shadow: 0 6px 18px -6px rgba(208, 124, 255, 0.7);
     }
     h1 {
         margin: 0;
-        font-size: 15px;
+        font-size: 13.5px;
         font-weight: 650;
         letter-spacing: -0.01em;
-    }
-    p {
-        margin: 1px 0 0;
-        font-size: 11.5px;
-        color: ${colors.faint};
+        white-space: nowrap;
     }
 `;
 
-const FieldLabel = styled.label`
-    display: block;
-    font-size: 12.5px;
-    color: ${colors.muted};
-    margin-bottom: 6px;
+const DropOverlay = styled.div`
+    position: absolute;
+    inset: 12px;
+    display: grid;
+    place-items: center;
+    border: 2px dashed rgba(139, 157, 255, 0.6);
+    border-radius: ${radius.lg};
+    background: rgba(8, 10, 18, 0.55);
+    color: ${colors.text};
+    font-size: 15px;
+    font-weight: 600;
+    z-index: 40;
+    pointer-events: none;
 `;
 
 const Dock = styled.div`
@@ -239,36 +264,52 @@ const LoopButton = styled.button<{ playing: boolean }>`
     }
 `;
 
-const Shortcuts = styled.div`
-    position: absolute;
-    top: 16px;
-    left: 50%;
-    transform: translateX(-50%);
-    display: flex;
-    gap: 14px;
-    padding: 7px 14px;
-    font-size: 11.5px;
-    color: ${colors.faint};
-    border-radius: ${radius.pill};
-    background: rgba(8, 10, 18, 0.35);
-    border: 1px solid ${colors.line};
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-    z-index: 5;
-    pointer-events: none;
-    white-space: nowrap;
-
-    @media (max-width: 1100px) {
-        display: none;
-    }
-`;
-
 /** Space the floating panels take up at each edge of the viewport */
 const PANEL_INSET = 16 + 300 + 16;
 const DOCK_INSET = 92;
 const FIT_MARGIN = 32;
 const MAX_FIT_ZOOM = 2;
 const HISTORY_LENGTH = 240;
+/** Largest graph the importer accepts */
+const MAX_IMPORT_NODES = 50_000;
+/** Imports with more edges than this switch live metrics off (crossings are O(E²)) */
+const LIVE_METRICS_EDGE_LIMIT = 5_000;
+/** Imports with more nodes than this (and no positions) are laid out with the multilevel algorithm */
+const MULTILEVEL_FROM = 500;
+/** Members listed in the inspector for a group */
+const MEMBER_SAMPLE = 8;
+
+/**
+ * An imported graph by node index, with starting positions when the file had
+ * them (rescaled so a typical edge is one spacing long, and centred)
+ */
+function importSpec(parsed: ParsedGraph, spacing: number): { spec: GraphSpec; positions?: Float64Array } {
+    const ids = parsed.nodes.map((n) => n.id);
+    const index = new Map(ids.map((id, i) => [id, i]));
+    const spec: GraphSpec = {
+        ids,
+        edges: parsed.edges.map((e) => ({ id: e.id, source: index.get(e.source)!, target: index.get(e.target)! })),
+    };
+    if (!parsed.positions) return { spec };
+    const raw = ids.map((id) => parsed.positions!.get(id)!);
+    const lengths = spec.edges
+        .map((e) => Math.hypot(raw[e.source].x - raw[e.target].x, raw[e.source].y - raw[e.target].y))
+        .filter((d) => d > 0)
+        .sort((a, b) => a - b);
+    const typical = lengths.length ? lengths[lengths.length >> 1] : 1;
+    const scale = spacing / typical;
+    const cx = raw.reduce((sum, p) => sum + p.x, 0) / raw.length;
+    const cy = raw.reduce((sum, p) => sum + p.y, 0) / raw.length;
+    const positions = new Float64Array(ids.length * 2);
+    raw.forEach((p, i) => {
+        positions[2 * i] = (p.x - cx) * scale;
+        positions[2 * i + 1] = (p.y - cy) * scale;
+    });
+    return { spec, positions };
+}
+
+/** Node sizes follow a moving layout at most this often */
+const SIZING_INTERVAL_MS = 250;
 
 /**
  * A generated graph by node index, as the simulation and renderer see it:
@@ -330,6 +371,9 @@ interface Grouping {
     leaves: number;
 }
 
+/** The selected node, for the HUD and the inspector */
+type Selection = SelectedNode & { inspection: Inspection };
+
 const idleStats: SimStats = {
     status: 'idle',
     iteration: 0,
@@ -338,6 +382,7 @@ const idleStats: SimStats = {
     stale: 0,
     stalePatience: 0,
     details: {},
+    stability: unknownStability,
 };
 
 const GraphVisualizer = () => {
@@ -348,12 +393,19 @@ const GraphVisualizer = () => {
     const [display, setDisplay] = useState<DisplayParams>(defaultDisplayParams);
     const [graphType, setGraphType] = useState<GraphType>('grid');
     const [nodeCount, setNodeCount] = useState(200);
+    /** Each graph type's shape parameter, once changed from its default */
+    const [graphParams, setGraphParams] = useState<Partial<Record<GraphType, number>>>({});
     // Mirrors the simulation's mode, as reported in its frames
     const [mode, setMode] = useState<SimMode>('idle');
     const [stats, setStats] = useState<SimStats>(idleStats);
     const [history, setHistory] = useState<number[]>([]);
     const [counts, setCounts] = useState({ nodes: 0, edges: 0 });
-    const [selected, setSelected] = useState<SelectedNode | null>(null);
+    const [selected, setSelected] = useState<Selection | null>(null);
+    const [dataset, setDataset] = useState<DatasetInfo | null>(null);
+    const [importError, setImportError] = useState<string | null>(null);
+    const [dragging, setDragging] = useState(false);
+    /** The node whose details were closed (they reopen for the next node) */
+    const [inspectorClosedFor, setInspectorClosedFor] = useState<string | null>(null);
     const [panelOpen, setPanelOpen] = useState(true);
     const [speed, setSpeed] = useState(DEFAULT_SPEED);
     const [transport, setTransport] = useState<Transport>(sharedMemoryAvailable() ? 'shared' : 'message');
@@ -362,6 +414,12 @@ const GraphVisualizer = () => {
     const [scoreLegend, setScoreLegend] = useState<ScoreLegend | null>(null);
     const [picks, setPicks] = useState<Picks>(noPicks);
     const [grouping, setGrouping] = useState<Grouping>({ groups: 0, depth: 0, leaves: 0 });
+    const [lastCoarsening, setLastCoarsening] = useState<LastCoarsening | null>(null);
+    /** The visible graph, for building menus (the renderer and loop use viewGraphRef) */
+    const [viewGraph, setViewGraph] = useState<ViewGraph | null>(null);
+    const [contextMenu, setContextMenu] = useState<{ x: number; y: number; target: ContextTarget } | null>(null);
+    /** Algorithm of the coarsening in flight, to label its result */
+    const pendingCoarsenRef = useRef<string | null>(null);
 
     /*
         REFS (state the render loop and event handlers read without re-rendering)
@@ -373,7 +431,17 @@ const GraphVisualizer = () => {
     // visible graph the renderer draws (both as the simulation last reported)
     const specRef = useRef<GraphSpec | null>(null);
     const hierarchyRef = useRef<HierarchySpec>({ groups: [] });
+    // Imported node properties (main thread only), and each group's children
+    const nodeAttributesRef = useRef(new Map<string, Attributes>());
+    const groupChildrenRef = useRef(new Map<string, readonly string[]>());
+    /** A group's member summary, kept while the same group stays selected */
+    const memberCacheRef = useRef<{ key: string; group: NonNullable<Inspection['group']> } | null>(null);
     const viewGraphRef = useRef<ViewGraph | null>(null);
+    /** The structure on screen, and the multilevel layout's coarse level over it (null: none) */
+    const structureVersionRef = useRef(-1);
+    const levelGroupsRef = useRef<Int32Array | null>(null);
+    /** What the coarse level draws, for sizing nodes by it */
+    const levelOverlayRef = useRef<LevelOverlay | null>(null);
     const degreesRef = useRef<number[]>([]);
     // Positions: as last read from the simulation, and as drawn
     const readBufferRef = useRef(new Float64Array(0));
@@ -387,6 +455,12 @@ const GraphVisualizer = () => {
     const nodeScoresRef = useRef<NodeScores | null>(null);
     const regionKeyRef = useRef('');
     const perfRef = useRef(createPerfCounters());
+    // Node sizing: the size last applied, when, and each node's leaf count
+    const nodeSizeRef = useRef(0);
+    const lastSizingRef = useRef(0);
+    /** The last size applied was only part of the way to its target (eased) */
+    const sizingPendingRef = useRef(false);
+    const leafCountsRef = useRef<number[]>([]);
     const simPerfRef = useRef<SimPerf | null>(null);
 
     const layoutParamsRef = useRef(layoutParams);
@@ -422,11 +496,10 @@ const GraphVisualizer = () => {
         panelOpenRef.current = panelOpen;
     }, [panelOpen]);
 
-    /** Fit the graph into the area left uncovered by the floating panels */
-    const fit = useCallback(() => {
+    /** The part of the screen the graph is fitted into: what the floating panels leave uncovered */
+    const fitArea = useCallback(() => {
         const view = viewRef.current;
-        if (!view) return;
-
+        if (!view) return null;
         const { width, height } = view.size();
         // Fall back to the full viewport when the panels leave too little room
         const left = width - 2 * PANEL_INSET > 240 ? PANEL_INSET : 0;
@@ -434,36 +507,123 @@ const GraphVisualizer = () => {
         const area = {
             x1: left + FIT_MARGIN,
             x2: width - right - FIT_MARGIN,
-            y1: 56 + FIT_MARGIN,
+            // Below the menu bar
+            y1: 64 + FIT_MARGIN,
             y2: height - DOCK_INSET - FIT_MARGIN,
         };
-        view.fit(area, MAX_FIT_ZOOM);
+        return area;
     }, []);
+
+    /** Fit the graph into the area left uncovered by the floating panels */
+    const fit = useCallback(() => {
+        const area = fitArea();
+        if (area) viewRef.current?.fit(area, MAX_FIT_ZOOM);
+    }, [fitArea]);
+
+    /**
+     * Size nodes: as set, or from the drawn layout (see nodeSizing). Small
+     * changes are ignored and moderate ones eased in, so sizes don't flicker
+     * while a layout spreads out; `force` applies the new size at once.
+     */
+    const applyNodeSize = useCallback(
+        (force: boolean) => {
+            const view = viewRef.current;
+            const graph = viewGraphRef.current;
+            const area = fitArea();
+            if (!view || !graph || !area) return;
+            const display = displayRef.current;
+            // Coarse levels are always laid out compound-aware, and sized by what they draw
+            const overlay = levelOverlayRef.current;
+            const compoundAware = overlay ? true : layoutParamsRef.current.compoundAware;
+            let size = display.nodeSize;
+            if (display.autoSize) {
+                const drawn = overlay
+                    ? visibleLevel(overlay, graph, drawnRef.current, leafCountsRef.current)
+                    : { positions: drawnRef.current, edges: graph.edges, leafCounts: leafCountsRef.current };
+                const sizing = autoNodeSize({
+                    ...drawn,
+                    compoundAware,
+                    area: { width: area.x2 - area.x1, height: area.y2 - area.y1 },
+                    maxZoom: MAX_FIT_ZOOM,
+                    scale: display.sizeScale,
+                });
+                if (!sizing) return;
+                size = sizing.nodeSize;
+                const previous = nodeSizeRef.current;
+                sizingPendingRef.current = false;
+                if (!force && previous > 0) {
+                    const ratio = size / previous;
+                    if (Math.abs(ratio - 1) < 0.04) return;
+                    if (ratio > 2 / 3 && ratio < 1.5) {
+                        size = previous + (size - previous) / 2;
+                        sizingPendingRef.current = true;
+                    }
+                }
+            }
+            nodeSizeRef.current = size;
+            lastSizingRef.current = performance.now();
+            view.setNodeSize(size, compoundAware);
+        },
+        [fitArea]
+    );
 
     // Re-fit into the space the panel frees up or takes away
     useEffect(() => {
         if (displayRef.current.autoFit) fit();
     }, [panelOpen, fit]);
 
-    const readSelected = useCallback((): SelectedNode | null => {
+    const readSelected = useCallback((): Selection | null => {
         const index = selectedIndexRef.current;
         const graph = viewGraphRef.current;
         if (index === null || !graph || index >= graph.ids.length) return null;
         const drawn = drawnRef.current;
         const scores = nodeScoresRef.current;
         const meta = graph.nodes?.[index];
+        const id = graph.ids[index];
+        const attributes = nodeAttributesRef.current;
+        const signal = scores
+            ? { label: coloringOption(displayRef.current.colorBy).label, value: scores.raw[index] }
+            : undefined;
+        const isGroup = meta?.kind === 'group';
+
+        // A group's members change only with the structure: summarise once
+        let group: Inspection['group'];
+        if (isGroup) {
+            const key = `${id}|${hierarchyRef.current.groups.length}|${meta!.leafCount}`;
+            if (memberCacheRef.current?.key !== key) {
+                const leaves = leavesOf(id, groupChildrenRef.current);
+                memberCacheRef.current = {
+                    key,
+                    group: {
+                        leafCount: meta!.leafCount,
+                        height: meta!.height ?? 1,
+                        sample: leaves.slice(0, MEMBER_SAMPLE).map((leaf) => labelOf(leaf, attributes.get(leaf))),
+                        attributes: summarizeAttributes(leaves.map((leaf) => attributes.get(leaf) ?? {})),
+                    },
+                };
+            }
+            group = memberCacheRef.current.group;
+        }
+        const x = drawn[2 * index] ?? 0;
+        const y = drawn[2 * index + 1] ?? 0;
+        const degree = degreesRef.current[index] ?? 0;
         return {
-            id: graph.ids[index],
-            group:
-                meta?.kind === 'group'
-                    ? { label: meta.label, leafCount: meta.leafCount, height: meta.height ?? 1 }
-                    : undefined,
-            degree: degreesRef.current[index] ?? 0,
-            x: drawn[2 * index] ?? 0,
-            y: drawn[2 * index + 1] ?? 0,
-            signal: scores
-                ? { label: coloringOption(displayRef.current.colorBy).label, value: scores.raw[index] }
-                : undefined,
+            id,
+            group: isGroup ? { label: meta!.label, leafCount: meta!.leafCount, height: meta!.height ?? 1 } : undefined,
+            degree,
+            x,
+            y,
+            signal,
+            inspection: {
+                id,
+                label: isGroup ? meta!.label : labelOf(id, attributes.get(id)),
+                degree,
+                x,
+                y,
+                properties: isGroup ? [] : propertyRows(attributes.get(id) ?? {}),
+                group,
+                signal,
+            },
         };
     }, []);
 
@@ -480,8 +640,18 @@ const GraphVisualizer = () => {
                 degrees[e.source]++;
                 degrees[e.target]++;
             }
-            const viewGraph: ViewGraph = { ids: graph.ids, edges: graph.edges, degrees, positions, nodes: graph.nodes };
+            // Plain nodes are labelled from the data where it has labels
+            const attributes = nodeAttributesRef.current;
+            const nodes = attributes.size
+                ? graph.nodes.map((n, i) => (n.kind === 'node' ? { ...n, label: labelOf(graph.ids[i], attributes.get(graph.ids[i])) } : n))
+                : graph.nodes;
+            const viewGraph: ViewGraph = { ids: graph.ids, edges: graph.edges, degrees, positions, nodes };
+            groupChildrenRef.current = new Map(hierarchy.groups.map((g) => [g.id, g.children]));
             viewGraphRef.current = viewGraph;
+            structureVersionRef.current = event.structureVersion;
+            levelGroupsRef.current = null;
+            levelOverlayRef.current = null;
+            leafCountsRef.current = graph.nodes.map((n) => n.leafCount);
             hierarchyRef.current = hierarchy;
             degreesRef.current = degrees;
             readBufferRef.current = new Float64Array(count * 2);
@@ -494,7 +664,10 @@ const GraphVisualizer = () => {
             nodeScoresRef.current = null;
             historyRef.current = [];
             viewRef.current?.setGraph(viewGraph);
+            applyNodeSize(true);
 
+            setViewGraph(viewGraph);
+            setContextMenu(null);
             setPicks(noPicks);
             setSelected(null);
             setCounts({ nodes: count, edges: graph.edges.length });
@@ -503,10 +676,17 @@ const GraphVisualizer = () => {
                 depth: graph.nodes.reduce((d, n) => Math.max(d, n.height), 0),
                 leaves: graph.nodes.reduce((sum, n) => sum + n.leafCount, 0),
             });
-            if (event.reason === 'load') setMetricRecords({});
+            if (event.reason === 'load') {
+                setMetricRecords({});
+                setLastCoarsening(null);
+            }
+            if (event.reason === 'coarsen' && pendingCoarsenRef.current) {
+                setLastCoarsening({ algorithm: pendingCoarsenRef.current, levels: event.levels ?? [] });
+                pendingCoarsenRef.current = null;
+            }
             if (event.reason === 'load' || displayRef.current.autoFit) fit();
         },
-        [fit]
+        [fit, applyNodeSize]
     );
 
     const handleEvent = useCallback(
@@ -543,11 +723,21 @@ const GraphVisualizer = () => {
                         stale: snapshot.stale,
                         stalePatience: snapshot.stalePatience,
                         details: snapshot.details,
+                        stability: snapshot.stability,
                     });
                     setHistory(historyRef.current.slice());
                     setSelected(readSelected());
                     break;
                 }
+                case 'levelGroups':
+                    // Draw a multilevel layout's coarse level the way groups are drawn
+                    if (event.structureVersion !== structureVersionRef.current) break;
+                    levelGroupsRef.current = event.groupOf;
+                    viewRef.current?.setLevelGroups(event.groupOf);
+                    levelOverlayRef.current =
+                        event.groupOf && viewGraphRef.current ? levelOverlay(viewGraphRef.current, event.groupOf) : null;
+                    applyNodeSize(true);
+                    break;
                 case 'metrics':
                     setMetricRecords(event.records);
                     break;
@@ -567,7 +757,7 @@ const GraphVisualizer = () => {
                     break;
             }
         },
-        [applyStructure, fit, readSelected]
+        [applyStructure, applyNodeSize, fit, readSelected]
     );
 
     /*
@@ -575,6 +765,7 @@ const GraphVisualizer = () => {
     */
     useEffect(() => {
         let raf = 0;
+        let wasMoving = false;
         const frame = (now: number) => {
             raf = requestAnimationFrame(frame);
             const client = clientRef.current;
@@ -590,13 +781,21 @@ const GraphVisualizer = () => {
                 interpRef.current.push(buffer, read.snapVersion !== last.snapVersion, now);
                 lastReadRef.current = read;
             }
-            if (fresh || interpRef.current.moving(now)) {
+            const moving = fresh || interpRef.current.moving(now);
+            if (moving) {
                 interpRef.current.sample(now, drawnRef.current);
                 // The renderer leaves a node being dragged where the pointer has it
                 view.setPositions(drawnRef.current);
                 // Hold the camera still while a node is dragged, so it stays under the pointer
                 if (displayRef.current.autoFit && grabbedRef.current.size === 0) fit();
             }
+            // Follow the layout while it moves, finish easing, and size once more
+            // when it comes to rest (a quick solve can finish between updates)
+            if (wasMoving && !moving) applyNodeSize(false);
+            else if ((fresh || sizingPendingRef.current) && now - lastSizingRef.current > SIZING_INTERVAL_MS) {
+                applyNodeSize(false);
+            }
+            wasMoving = moving;
 
             const perf = perfRef.current;
             perf.frames++;
@@ -604,7 +803,7 @@ const GraphVisualizer = () => {
         };
         raf = requestAnimationFrame(frame);
         return () => cancelAnimationFrame(raf);
-    }, [fit]);
+    }, [fit, applyNodeSize]);
 
     /*
         GRAPH LOADING
@@ -631,12 +830,66 @@ const GraphVisualizer = () => {
      * renderer gets it back from the simulation, with starting positions.
      */
     const loadGraph = useCallback(
-        (type: GraphType, n: number) => {
-            const spec = graphSpecOf(generateGraph(type, n));
+        (type: GraphType, n: number, param?: number) => {
+            const spec = graphSpecOf(generateGraph(type, n, param));
             specRef.current = spec;
+            nodeAttributesRef.current = new Map();
             hierarchyRef.current = { groups: [] };
             sendLoad(spec);
             send({ type: 'run', mode: 'running' });
+        },
+        [send, sendLoad]
+    );
+
+    /** Read a graph file, and load it like a generated graph (with its properties kept for the inspector) */
+    const importFile = useCallback(
+        async (file: File) => {
+            let parsed: ParsedGraph;
+            try {
+                parsed = parseGraphFile(file.name, await file.text());
+            } catch (error) {
+                setImportError(error instanceof Error ? error.message : String(error));
+                return;
+            }
+            if (parsed.nodes.length > MAX_IMPORT_NODES) {
+                setImportError(
+                    `${parsed.nodes.length.toLocaleString()} nodes is more than this app handles (${MAX_IMPORT_NODES.toLocaleString()}).`
+                );
+                return;
+            }
+            const notes: string[] = [];
+            const { spec, positions } = importSpec(parsed, layoutParamsRef.current.spacing);
+            if (positions) notes.push('Started from the positions in the file; press Run to refine them');
+
+            // Settings suited to the graph's size
+            if (!positions && spec.ids.length > MULTILEVEL_FROM && layoutParamsRef.current.algorithm !== 'multilevel') {
+                const next = { ...layoutParamsRef.current, algorithm: 'multilevel' as const };
+                layoutParamsRef.current = next;
+                setLayoutParams(next);
+                notes.push('Laid out with the multilevel algorithm (large graph)');
+            }
+            if (spec.edges.length > LIVE_METRICS_EDGE_LIMIT && metricSettingsRef.current.live) {
+                const next = { ...metricSettingsRef.current, live: false };
+                metricSettingsRef.current = next;
+                setMetricSettings(next);
+                notes.push('Live metrics switched off (large graph); compute them from the Metrics tab');
+            }
+
+            nodeAttributesRef.current = new Map(parsed.nodes.map((n) => [n.id, n.attributes]));
+            specRef.current = spec;
+            hierarchyRef.current = { groups: [] };
+            setImportError(null);
+            setDataset({
+                name: file.name,
+                format: formatNames[parsed.format],
+                nodes: spec.ids.length,
+                edges: spec.edges.length,
+                directed: parsed.directed,
+                notes,
+                warnings: parsed.warnings,
+            });
+            sendLoad(spec, positions);
+            if (!positions) send({ type: 'run', mode: 'running' });
         },
         [send, sendLoad]
     );
@@ -664,6 +917,7 @@ const GraphVisualizer = () => {
                     selectedIndexRef.current = i;
                     setSelected(readSelected());
                 },
+                onContextMenu: (target, x, y) => setContextMenu({ x, y, target }),
                 onPickChange: (nodes, edges) => {
                     const graph = viewGraphRef.current;
                     if (!graph) return;
@@ -671,6 +925,7 @@ const GraphVisualizer = () => {
                 },
                 onResize: () => {
                     if (displayRef.current.autoFit) fit();
+                    applyNodeSize(true);
                 },
             };
             const view = createView(kind, container, events, displayRef.current);
@@ -684,14 +939,16 @@ const GraphVisualizer = () => {
             if (graph) {
                 view.setGraph({ ...graph, positions: Float64Array.from(drawnRef.current) });
                 view.setRegion(snapshotRef.current?.region ?? []);
+                view.setLevelGroups(levelGroupsRef.current);
                 view.setHeat(nodeScoresRef.current?.heat ?? null);
+                applyNodeSize(true);
                 fit();
             }
             if (import.meta.env.DEV) {
                 (window as unknown as { view?: GraphView }).view = view;
             }
         },
-        [fit, readSelected, send]
+        [fit, readSelected, send, applyNodeSize]
     );
 
     /*
@@ -773,8 +1030,14 @@ const GraphVisualizer = () => {
         // A different renderer is a new view; anything else restyles the current one
         if (viewRef.current && viewRef.current.kind !== display.renderer) mountView(display.renderer);
         viewRef.current?.setDisplay(display);
+        applyNodeSize(true);
         if (display.autoFit) fit();
-    }, [display, fit, mountView]);
+    }, [display, fit, mountView, applyNodeSize]);
+
+    // Group sizes depend on whether forces are compound-aware
+    useEffect(() => {
+        applyNodeSize(true);
+    }, [layoutParams.compoundAware, applyNodeSize]);
 
     /*
         ACTIONS
@@ -841,6 +1104,27 @@ const GraphVisualizer = () => {
         setPicks(noPicks);
     }, []);
 
+    /** Replace the picked set from code (the menu), keeping renderer and state in step */
+    const applyPicks = useCallback((nodes: readonly number[], edges: readonly number[]) => {
+        const graph = viewGraphRef.current;
+        if (!graph) return;
+        viewRef.current?.setPicked(nodes, edges);
+        setPicks(picksOf(graph, nodes, edges));
+    }, []);
+
+    const closeContextMenu = useCallback(() => setContextMenu(null), []);
+
+    /** Lay the graph out afresh with Yifan Hu's multilevel algorithm */
+    const runMultilevel = useCallback(() => {
+        if (layoutParamsRef.current.algorithm !== 'multilevel') {
+            // Switching algorithm starts a multilevel run from scratch
+            setLayoutParams((p) => ({ ...p, algorithm: 'multilevel' }));
+        } else {
+            send({ type: 'reset' });
+        }
+        send({ type: 'run', mode: 'running' });
+    }, [send]);
+
     const restoreGroundTruth = useCallback(() => {
         send({ type: 'flatten' });
         settle();
@@ -864,22 +1148,32 @@ const GraphVisualizer = () => {
         [send]
     );
 
-    const typeInfo = graphTypes.find((t) => t.value === graphType)!;
-    const nodeSpec: ParamSpec = {
-        label: 'Nodes',
-        min: 2,
-        max: typeInfo.maxNodes,
-        step: 1,
-        log: true,
-        hint: 'Number of nodes to generate',
-        format: (v) => v.toFixed(0),
-    };
-
-    const changeGraphType = (type: GraphType) => {
+    const changeGraphType = useCallback((type: GraphType) => {
         const max = graphTypes.find((t) => t.value === type)!.maxNodes;
         setGraphType(type);
         setNodeCount((n) => Math.min(n, max));
-    };
+    }, []);
+    const generate = useCallback(() => {
+        setDataset(null);
+        setImportError(null);
+        loadGraph(graphType, nodeCount, graphParams[graphType]);
+    }, [loadGraph, graphType, nodeCount, graphParams]);
+    const changeGraphParam = useCallback(
+        (value: number) => setGraphParams((params) => ({ ...params, [graphType]: value })),
+        [graphType]
+    );
+
+    /** Run a coarsening algorithm from the menu */
+    const coarsen = useCallback(
+        (algorithm: string, options: Record<string, unknown>, levels: number) => {
+            pendingCoarsenRef.current = getCoarseningAlgorithm(algorithm)?.label ?? algorithm;
+            // A run that groups nothing sends no structure; show that too
+            setLastCoarsening(null);
+            send({ type: 'coarsen', algorithm, options, levels: { maxLevels: levels } });
+            settle();
+        },
+        [send, settle]
+    );
 
     /*
         KEYBOARD SHORTCUTS
@@ -918,6 +1212,7 @@ const GraphVisualizer = () => {
                 '[': () => setSpeed((v) => stepSpeed(v, -1)),
                 ']': () => setSpeed((v) => stepSpeed(v, 1)),
                 u: ungroupPicked,
+                m: runMultilevel,
                 Escape: clearPicks,
             };
             const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
@@ -929,65 +1224,143 @@ const GraphVisualizer = () => {
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    }, [toggleAutoRun, toggleContinuous, stepOnce, solve, kick, fit, resetToGrid, shuffle, reheat, groupPicked, ungroupPicked, clearPicks]);
+    }, [toggleAutoRun, toggleContinuous, stepOnce, solve, kick, fit, resetToGrid, shuffle, reheat, groupPicked, ungroupPicked, clearPicks, runMultilevel]);
+
+    const menuActions = useMemo<GraphMenuActions>(
+        () => ({
+            pick: applyPicks,
+            group: (nodes) => {
+                const ids = viewGraphRef.current?.ids;
+                if (!ids) return;
+                send({ type: 'group', nodes: [...new Set(nodes)].map((i) => ids[i]), edges: [] });
+                settle();
+            },
+            groupPicked,
+            clearPicks,
+            ungroup: (id) => {
+                send({ type: 'ungroup', ids: [id] });
+                settle();
+            },
+            expand: (id) => {
+                send({ type: 'expand', ids: [id] });
+                settle();
+            },
+            coarsen: (algorithm) => coarsen(algorithm, {}, 1),
+            restoreGroundTruth,
+            multilevel: runMultilevel,
+            resetToGrid,
+            fit,
+        }),
+        [applyPicks, send, settle, groupPicked, clearPicks, coarsen, restoreGroundTruth, runMultilevel, resetToGrid, fit]
+    );
+
+    const menus: MenuDef[] = [
+        {
+            id: 'graph',
+            label: 'Graph',
+            badge: dataset
+                ? `${dataset.name.length > 22 ? `${dataset.name.slice(0, 21)}…` : dataset.name} · ${dataset.nodes}`
+                : `${graphTypes.find((t) => t.value === graphType)!.label} · ${counts.nodes || nodeCount}`,
+            content: (
+                <GraphMenu
+                    graphType={graphType}
+                    nodeCount={nodeCount}
+                    onGraphTypeChange={changeGraphType}
+                    onNodeCountChange={setNodeCount}
+                    graphParam={graphParams[graphType]}
+                    onGraphParamChange={changeGraphParam}
+                    onGenerate={generate}
+                    dataset={dataset}
+                    importError={importError}
+                    onImport={importFile}
+                />
+            ),
+        },
+        {
+            id: 'coarsen',
+            label: 'Coarsen',
+            badge: grouping.groups > 0 ? `${counts.nodes} of ${grouping.leaves}` : undefined,
+            width: 300,
+            content: (
+                <CoarsenMenu
+                    groups={grouping.groups}
+                    lastRun={lastCoarsening}
+                    onCoarsen={coarsen}
+                    onRestore={restoreGroundTruth}
+                />
+            ),
+        },
+        {
+            id: 'simulation',
+            label: 'Simulation',
+            badge: transportOptions.find((o) => o.value === transport)?.label.replace('Worker · ', ''),
+            content: (
+                <SimulationMenu
+                    layout={layoutParams}
+                    onLayoutChange={updateLayout}
+                    transport={transport}
+                    sharedAvailable={sharedMemoryAvailable()}
+                    onTransportChange={changeTransport}
+                />
+            ),
+        },
+        {
+            id: 'view',
+            label: 'View',
+            badge: rendererOptions.find((o) => o.value === display.renderer)?.label.split(' (')[0],
+            content: <ViewMenu display={display} onDisplayChange={updateDisplay} />,
+        },
+        { id: 'shortcuts', label: 'Shortcuts', width: 300, content: <ShortcutsMenu /> },
+    ];
 
     // What the grouping bar offers
     const focusedGroup = picks.nodes.length + picks.edges.length === 0 && selected?.group ? selected.group : null;
     const ungroupable = ungroupTargets(picks, selected).length;
 
     return (
-        <Stage>
+        <Stage
+            onDragOver={(e) => {
+                if (!e.dataTransfer.types.includes('Files')) return;
+                e.preventDefault();
+                setDragging(true);
+            }}
+            onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                setDragging(false);
+            }}
+            onDrop={(e) => {
+                e.preventDefault();
+                setDragging(false);
+                const file = e.dataTransfer.files[0];
+                if (file) void importFile(file);
+            }}
+        >
             <Canvas ref={containerRef} />
+            {dragging && <DropOverlay>Drop a graph file to import it</DropOverlay>}
+            {selected && inspectorClosedFor !== selected.id && (
+                <NodeInspector
+                    inspection={selected.inspection}
+                    right={panelOpen ? PANEL_INSET : 16}
+                    onClose={() => setInspectorClosedFor(selected.id)}
+                />
+            )}
 
-            <LeftColumn>
-                <Brand>
+            <MenuBar
+                brand={
                     <Title>
                         <span className="logo">
                             <SparkIcon />
                         </span>
-                        <div>
-                            <h1>Force Layout Lab</h1>
-                            <p>Fruchterman–Reingold · Barnes–Hut</p>
-                        </div>
+                        <h1>Force Layout Lab</h1>
                     </Title>
+                }
+                menus={menus}
+            />
 
-                    <FieldLabel htmlFor="graph-type">Graph</FieldLabel>
-                    <Select
-                        id="graph-type"
-                        value={graphType}
-                        onChange={(e) => changeGraphType(e.target.value as GraphType)}
-                    >
-                        {graphTypes.map((t) => (
-                            <option key={t.value} value={t.value}>
-                                {t.label}
-                            </option>
-                        ))}
-                    </Select>
-                    <Slider spec={nodeSpec} value={nodeCount} onChange={setNodeCount} />
-                    <Button
-                        type="button"
-                        variant="primary"
-                        style={{ width: '100%' }}
-                        onClick={() => loadGraph(graphType, nodeCount)}
-                    >
-                        Generate graph
-                    </Button>
-                </Brand>
+            <LeftColumn>
+
                 <PerfMeter counters={perfRef} simPerf={simPerfRef} />
             </LeftColumn>
-
-            <Shortcuts aria-hidden="true">
-                <span><Kbd>Space</Kbd> run</span>
-                <span><Kbd>C</Kbd> run ∞</span>
-                <span><Kbd>S</Kbd> step</span>
-                <span><Kbd>Enter</Kbd> solve</span>
-                <span><Kbd>K</Kbd> kick</span>
-                <span><Kbd>⇧</Kbd> drag select</span>
-                <span><Kbd>[</Kbd> <Kbd>]</Kbd> speed</span>
-                <span><Kbd>H</Kbd> reheat</span>
-                <span><Kbd>F</Kbd> fit</span>
-                <span><Kbd>P</Kbd> panel</span>
-            </Shortcuts>
 
             <StatsHud
                 stats={stats}
@@ -1011,6 +1384,19 @@ const GraphVisualizer = () => {
                 onClear={clearPicks}
                 onRestore={restoreGroundTruth}
             />
+
+            {contextMenu && viewGraph && (
+                <GraphContextMenu
+                    x={contextMenu.x}
+                    y={contextMenu.y}
+                    target={contextMenu.target}
+                    graph={viewGraph}
+                    picked={picks}
+                    groups={grouping.groups}
+                    actions={menuActions}
+                    onClose={closeContextMenu}
+                />
+            )}
 
             <Dock role="toolbar" aria-label="Playback">
                 <IconButton type="button" onClick={resetToGrid} title="Reset to grid (G)" aria-label="Reset to grid">
@@ -1097,9 +1483,7 @@ const GraphVisualizer = () => {
                     onMetricSettingsChange={updateMetricSettings}
                     onComputeMetric={computeFromPanel}
                     scoreLegend={scoreLegend}
-                    transport={transport}
-                    sharedAvailable={sharedMemoryAvailable()}
-                    onTransportChange={changeTransport}
+                    hasGroups={grouping.groups > 0}
                 />
             )}
         </Stage>

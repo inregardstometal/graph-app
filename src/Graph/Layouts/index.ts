@@ -10,3 +10,5 @@ export * from './Spectral/LaplacianLayout';
 export * from './Spectral/DegreeNormalizedLayout';
 export * from './ForceDirected/MonteCarlo/MonteCarloLayout';
 export * from './ForceDirected/MonteCarlo/NodeTargeting';
+export * from './Multilevel/strategy';
+export * from './Multilevel/MultilevelLayout';

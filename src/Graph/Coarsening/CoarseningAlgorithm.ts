@@ -52,8 +52,23 @@ export interface CoarseningAlgorithm<O extends CoarseningOptions = CoarseningOpt
      */
     readonly relativeCost: number;
     readonly defaults: O;
+    /** Tunable options beyond the common ones, for building controls */
+    readonly optionSpecs?: readonly CoarseningOptionSpec[];
     coarsen(input: CoarseningInput, options?: Partial<O>): CoarseningResult;
 }
+
+/** Describes one numeric or boolean option, so a UI can offer it without knowing the algorithm */
+export type CoarseningOptionSpec =
+    | {
+          readonly key: string;
+          readonly kind: 'number';
+          readonly label: string;
+          readonly hint: string;
+          readonly min: number;
+          readonly max: number;
+          readonly step: number;
+      }
+    | { readonly key: string; readonly kind: 'boolean'; readonly label: string; readonly hint: string };
 
 /**
  * Base for algorithms that partition the nodes: subclasses label each node
@@ -67,26 +82,30 @@ export abstract class BaseCoarsening<O extends CoarseningOptions = CoarseningOpt
     abstract readonly description: string;
     abstract readonly relativeCost: number;
     abstract readonly defaults: O;
+    readonly optionSpecs?: readonly CoarseningOptionSpec[];
 
     coarsen(input: CoarseningInput, options?: Partial<O>): CoarseningResult {
         const resolved = { ...this.defaults, ...options } as O;
         const start = performance.now();
-        const labels = this.partition(input, resolved);
+        const output = this.partition(input, resolved);
+        const partition: Partition = isLabels(output) ? { labels: output } : output;
+        const { labels, names } = partition;
         if (labels.length !== input.graph.nodes.length) {
             throw new RangeError(`${this.id}: expected ${input.graph.nodes.length} labels, got ${labels.length}`);
         }
-        const groups = groupsFromLabels(labels, resolved).map((members, i) => ({
+        const groups = clustersFromLabels(labels, resolved).map(({ label, members }, i) => ({
             members,
-            label: this.groupLabel(input, members, i, resolved),
+            label: names?.get(label) ?? this.groupLabel(input, members, i, resolved),
         }));
-        return { groups, elapsedMs: performance.now() - start, details: this.details() };
+        return { groups, elapsedMs: performance.now() - start, details: partition.details ?? this.details() };
     }
 
     /**
      * Assign each node (by index) a cluster label. Nodes sharing a
      * non-negative label are grouped; a negative label leaves the node alone.
+     * Return a {@link Partition} to also name clusters or report figures.
      */
-    protected abstract partition(input: CoarseningInput, options: O): ArrayLike<number>;
+    protected abstract partition(input: CoarseningInput, options: O): ArrayLike<number> | Partition;
 
     /** Label for a proposed group; undefined lets the hierarchy name it */
     protected groupLabel(_input: CoarseningInput, _members: readonly number[], _index: number, _options: O): string | undefined {
@@ -99,8 +118,26 @@ export abstract class BaseCoarsening<O extends CoarseningOptions = CoarseningOpt
     }
 }
 
+/** A partition with extras: names for clusters (by label), and figures for display */
+export interface Partition {
+    labels: ArrayLike<number>;
+    names?: ReadonlyMap<number, string>;
+    details?: Readonly<Record<string, number | string>>;
+}
+
+const isLabels = (value: ArrayLike<number> | Partition): value is ArrayLike<number> =>
+    typeof (value as ArrayLike<number>).length === 'number';
+
 /** Clusters from per-node labels, in order of first appearance, sized within the options' bounds */
-export function groupsFromLabels(labels: ArrayLike<number>, { minGroupSize, maxGroupSize }: CoarseningOptions): number[][] {
+export function groupsFromLabels(labels: ArrayLike<number>, options: CoarseningOptions): number[][] {
+    return clustersFromLabels(labels, options).map((c) => c.members);
+}
+
+/** As {@link groupsFromLabels}, keeping each cluster's label (chunks of a split cluster share it) */
+export function clustersFromLabels(
+    labels: ArrayLike<number>,
+    { minGroupSize, maxGroupSize }: CoarseningOptions
+): { label: number; members: number[] }[] {
     const clusters = new Map<number, number[]>();
     for (let i = 0; i < labels.length; i++) {
         const label = labels[i];
@@ -111,11 +148,11 @@ export function groupsFromLabels(labels: ArrayLike<number>, { minGroupSize, maxG
     }
     const min = Math.max(2, minGroupSize);
     const max = Math.max(min, maxGroupSize);
-    const groups: number[][] = [];
-    for (const cluster of clusters.values()) {
+    const groups: { label: number; members: number[] }[] = [];
+    for (const [label, cluster] of clusters) {
         for (let start = 0; start < cluster.length; start += max) {
             const chunk = cluster.slice(start, start + max);
-            if (chunk.length >= min) groups.push(chunk);
+            if (chunk.length >= min) groups.push({ label, members: chunk });
         }
     }
     return groups;

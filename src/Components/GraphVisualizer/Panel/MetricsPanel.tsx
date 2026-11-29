@@ -377,88 +377,99 @@ interface Props {
     onSettingsChange: (patch: Partial<MetricSettings>) => void;
     /** Compute one metric by id, or all of them */
     onCompute: (id?: string) => void;
+    /**
+     * Which part to show: the overall quality and update schedule, the
+     * individual metrics, or both
+     */
+    part?: 'summary' | 'metrics' | 'all';
 }
 
-export function MetricsPanel({ settings, records, onSettingsChange, onCompute }: Props) {
+export function MetricsPanel({ settings, records, onSettingsChange, onCompute, part = 'all' }: Props) {
     const shared = sharedInterval(settings);
     const live = liveMetricIds(settings);
 
     return (
         <>
-            <Section title="Overall quality" aside={formatQuality(records[qualityMetric.id]?.result.value ?? NaN)}>
-                <QualityCard settings={settings} records={records} />
-                <Button type="button" style={{ width: '100%', marginBottom: 12 }} onClick={() => onCompute()}>
-                    Compute all
-                </Button>
-            </Section>
+            {part !== 'metrics' && (
+                <>
+                    <Section title="Overall quality" aside={formatQuality(records[qualityMetric.id]?.result.value ?? NaN)}>
+                        <QualityCard settings={settings} records={records} />
+                        <Button type="button" style={{ width: '100%', marginBottom: 12 }} onClick={() => onCompute()}>
+                            Compute all
+                        </Button>
+                    </Section>
 
-            <Section
-                title="Live updates"
-                aside={settings.live ? `On · ${live.length} of ${layoutMetrics.length}` : 'Off'}
-            >
-                <Toggle
-                    label="Compute while running"
-                    hint="Recompute metrics on their schedules while the simulation runs, and all of them once more when it stops"
-                    checked={settings.live}
-                    onChange={(on) => onSettingsChange({ live: on })}
-                />
-                <Segmented
-                    options={modeOptions}
-                    value={settings.mode}
-                    onChange={(mode) => onSettingsChange(withMode(settings, mode))}
-                />
-                <div style={{ height: 12 }} />
-
-                {settings.mode === 'basic' ? (
-                    <>
-                        <Slider
-                            spec={exactnessSpec}
-                            value={settings.exactness}
-                            defaultValue={defaultMetricSettings.exactness}
-                            onChange={(exactness) => onSettingsChange({ exactness })}
+                    <Section
+                        title="Live updates"
+                        aside={settings.live ? `On · ${live.length} of ${layoutMetrics.length}` : 'Off'}
+                    >
+                        <Toggle
+                            label="Compute while running"
+                            hint="Recompute metrics on their schedules while the simulation runs, and all of them once more when it stops"
+                            checked={settings.live}
+                            onChange={(on) => onSettingsChange({ live: on })}
                         />
-                        <Schedule aria-label="Resulting schedule">
-                            {layoutMetrics.map((m) => (
-                                <div key={m.id} style={{ display: 'contents' }}>
-                                    <dt>{m.name}</dt>
-                                    <dd style={settings.excluded.includes(m.id) ? { opacity: 0.4 } : undefined}>
-                                        every {effectiveInterval(settings, m)}
-                                    </dd>
-                                </div>
-                            ))}
-                        </Schedule>
-                        <Hint>Intervals scale with each metric’s cost, so slow metrics never run as often as fast ones.</Hint>
-                    </>
-                ) : (
-                    <>
-                        <Slider
-                            spec={{
-                                ...intervalSpec(
-                                    shared.mixed ? 'All metrics (mixed)' : 'All metrics',
-                                    'Sets every metric’s interval at once. Fine-tune each one in its card below.'
-                                ),
-                                format: (v) => `${shared.mixed ? '~' : ''}${iterations(v)}`,
-                            }}
-                            value={shared.value}
-                            onChange={(v) => onSettingsChange({ intervals: allIntervals(v) })}
+                        <Segmented
+                            options={modeOptions}
+                            value={settings.mode}
+                            onChange={(mode) => onSettingsChange(withMode(settings, mode))}
                         />
-                        <Hint>Each card below has its own interval and its weight in the overall quality.</Hint>
-                    </>
-                )}
-            </Section>
+                        <div style={{ height: 12 }} />
 
-            <Section title="Layout quality" aside={`${layoutMetrics.length} metrics`}>
-                {layoutMetrics.map((metric) => (
-                    <MetricCard
-                        key={metric.id}
-                        metric={metric}
-                        record={records[metric.id]}
-                        settings={settings}
-                        onSettingsChange={onSettingsChange}
-                        onCompute={() => onCompute(metric.id)}
-                    />
-                ))}
-            </Section>
+                        {settings.mode === 'basic' ? (
+                            <>
+                                <Slider
+                                    spec={exactnessSpec}
+                                    value={settings.exactness}
+                                    defaultValue={defaultMetricSettings.exactness}
+                                    onChange={(exactness) => onSettingsChange({ exactness })}
+                                />
+                                <Schedule aria-label="Resulting schedule">
+                                    {layoutMetrics.map((m) => (
+                                        <div key={m.id} style={{ display: 'contents' }}>
+                                            <dt>{m.name}</dt>
+                                            <dd style={settings.excluded.includes(m.id) ? { opacity: 0.4 } : undefined}>
+                                                every {effectiveInterval(settings, m)}
+                                            </dd>
+                                        </div>
+                                    ))}
+                                </Schedule>
+                                <Hint>Intervals scale with each metric’s cost, so slow metrics never run as often as fast ones.</Hint>
+                            </>
+                        ) : (
+                            <>
+                                <Slider
+                                    spec={{
+                                        ...intervalSpec(
+                                            shared.mixed ? 'All metrics (mixed)' : 'All metrics',
+                                            'Sets every metric’s interval at once. Fine-tune each one in its card below.'
+                                        ),
+                                        format: (v) => `${shared.mixed ? '~' : ''}${iterations(v)}`,
+                                    }}
+                                    value={shared.value}
+                                    onChange={(v) => onSettingsChange({ intervals: allIntervals(v) })}
+                                />
+                                <Hint>Each card below has its own interval and its weight in the overall quality.</Hint>
+                            </>
+                        )}
+                    </Section>
+                </>
+            )}
+
+            {part !== 'summary' && (
+                <Section title="Layout quality" aside={`${layoutMetrics.length} metrics`}>
+                    {layoutMetrics.map((metric) => (
+                        <MetricCard
+                            key={metric.id}
+                            metric={metric}
+                            record={records[metric.id]}
+                            settings={settings}
+                            onSettingsChange={onSettingsChange}
+                            onCompute={() => onCompute(metric.id)}
+                        />
+                    ))}
+                </Section>
+            )}
         </>
     );
 }

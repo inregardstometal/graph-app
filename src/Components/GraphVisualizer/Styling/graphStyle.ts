@@ -55,7 +55,7 @@ export function buildStylesheet(
                 'border-width': Math.max(1, size / 10),
                 'border-color': '#ffffff',
                 'border-opacity': 0.35,
-                label: display.showLabels ? 'data(id)' : '',
+                label: display.showLabels ? 'data(label)' : '',
                 color: colors.muted,
                 'font-family': 'Inter, system-ui, sans-serif',
                 'font-size': Math.max(7, size * 0.6),
@@ -157,6 +157,11 @@ export function buildStylesheet(
         {
             selector: 'node.faded',
             style: { opacity: 0.25 },
+        },
+        {
+            // Members of a multilevel layout's coarse nodes, and the edges a coarse level replaces
+            selector: '.level-hidden',
+            style: { display: 'none' },
         },
         {
             selector: 'edge.faded',

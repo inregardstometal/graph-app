@@ -13,9 +13,5 @@ export const pickColors = {
     boxFill: 'rgba(127, 220, 255, 0.08)',
 };
 
-/**
- * How much bigger a compound node is drawn than a plain one: grows with the
- * number of ground-truth nodes it holds, slowly enough that big groups don't
- * swamp the view
- */
-export const groupRadiusScale = (leafCount: number) => 1 + 0.5 * Math.log2(Math.max(1, leafCount));
+/** With more groups than this, their labels follow the label setting like any node's */
+export const ALWAYS_LABEL_GROUPS = 40;

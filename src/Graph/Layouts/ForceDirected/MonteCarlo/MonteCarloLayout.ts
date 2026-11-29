@@ -179,6 +179,10 @@ export class MonteCarloLayout extends BHLayout {
     get proposals() {
         return this._proposals;
     }
+    /** Each trial perturbs a region and resettles it: a fresh start for the dynamics */
+    override get epoch(): number {
+        return this._proposals;
+    }
 
     /** Settling, plus every trial at its iteration cap */
     override get iterationBudget() {

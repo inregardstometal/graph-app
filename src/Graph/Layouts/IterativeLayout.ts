@@ -106,12 +106,33 @@ export interface IterativeLayout {
     /** Take node positions from another layout of the same graph */
     copyPositionsFrom(other: IterativeLayout): void;
     /**
+     * Whether forces account for compound nodes (Node.data.mass) and stand-in
+     * edges (Edge.data.weight); see BaseIterativeLayout.compoundAware
+     */
+    compoundAware: boolean;
+    /** Whether the graph has any node or edge heavier than one */
+    readonly hasCompounds: boolean;
+    /**
      * Continue the cooling schedule of a layout of a different graph (e.g.
      * the same graph before coarsening), so a layout whose positions were
      * carried over settles gently instead of starting hot. Positions are not
      * copied.
      */
     warmStartFrom(other: IterativeLayout): void;
+    /**
+     * Node positions were set from outside (e.g. carried over a regroup):
+     * continue from them. Most layouts read positions every iteration and
+     * need do nothing; layouts with positions of their own take them here.
+     */
+    adoptPositions(): void;
+    /**
+     * Counts deliberate jumps in the layout's dynamics (a multilevel layout
+     * moving to the next level, a Monte Carlo trial), so whatever watches the
+     * energy can start afresh instead of mistaking them for instability
+     */
+    readonly epoch: number;
+    /** Called after every iteration, inside batches too (for per-iteration monitoring) */
+    onIteration: (() => void) | null;
 }
 
 /**
@@ -132,6 +153,38 @@ export abstract class BaseIterativeLayout extends GraphLayout implements Iterati
      * as in `FlatGraph.adjacencyMap`, self-loops dropped)
      */
     protected neighbors: number[][];
+    /**
+     * Aligned with {@link neighbors}: the weight of each edge (how many
+     * original edges it stands for), or all ones when not compound-aware
+     */
+    protected neighborWeights: number[][];
+    /**
+     * Per node: its mass (how many original nodes it stands for), or all ones
+     * when not compound-aware. Mirrored in each FlatNode's `mass`.
+     */
+    protected mass: Float64Array;
+    /** Masses and weights as given by the graph, whatever the setting */
+    private readonly givenMass: Float64Array;
+    private readonly givenWeights: number[][];
+    /** Whether any node or edge is heavier than one */
+    readonly hasCompounds: boolean;
+
+    protected _compoundAware = true;
+    /**
+     * Whether forces account for compound nodes and stand-in edges: a node
+     * standing for m original nodes repels like m nodes, and an edge standing
+     * for w edges pulls like w springs, so groups get room in proportion to
+     * what they hold. Off treats every node and edge as one.
+     */
+    get compoundAware(): boolean {
+        return this._compoundAware;
+    }
+    set compoundAware(val: boolean) {
+        if (val === this._compoundAware) return;
+        this._compoundAware = val;
+        this.applyWeights();
+        this.wake();
+    }
 
     protected _iteration = 0;
     protected _converged = false;
@@ -186,12 +239,48 @@ export abstract class BaseIterativeLayout extends GraphLayout implements Iterati
         const index = new Map<string, number>();
         this.nodes.forEach((node, i) => index.set(node.id, i));
 
-        this.neighbors = this.nodes.map((node, i) =>
-            (this.flatGraph.adjacencyMap.get(node.id) ?? [])
-                .map((id) => index.get(id))
-                .filter((j): j is number => j !== undefined && j !== i)
-        );
+        // One entry per edge at each end, in edge order (self-loops dropped)
+        const n = this.nodes.length;
+        this.neighbors = Array.from({ length: n }, () => [] as number[]);
+        this.givenWeights = Array.from({ length: n }, () => [] as number[]);
+        let heavy = false;
+        for (const { data } of graph.edges) {
+            const s = index.get(data.source);
+            const t = index.get(data.target);
+            if (s === undefined || t === undefined || s === t) continue;
+            const w = data.weight !== undefined && data.weight > 0 ? data.weight : 1;
+            if (w !== 1) heavy = true;
+            this.neighbors[s].push(t);
+            this.givenWeights[s].push(w);
+            this.neighbors[t].push(s);
+            this.givenWeights[t].push(w);
+        }
+        this.givenMass = new Float64Array(n).fill(1);
+        for (const node of graph.nodes) {
+            const i = index.get(node.data.id);
+            const m = node.data.mass;
+            if (i !== undefined && m !== undefined && m > 0) {
+                this.givenMass[i] = m;
+                if (m !== 1) heavy = true;
+            }
+        }
+        this.hasCompounds = heavy;
+        this.mass = new Float64Array(n);
+        this.neighborWeights = [];
+        this.applyWeights();
     }
+
+    /** Set the effective masses and weights from the given ones and the setting */
+    private applyWeights() {
+        const aware = this._compoundAware;
+        this.mass = aware ? Float64Array.from(this.givenMass) : new Float64Array(this.givenMass.length).fill(1);
+        this.neighborWeights = aware ? this.givenWeights.map((w) => [...w]) : this.givenWeights.map((w) => w.map(() => 1));
+        this.nodes.forEach((node, i) => (node.mass = this.mass[i]));
+        this.onWeightsChanged();
+    }
+
+    /** Hook for layouts that cache anything derived from masses or weights */
+    protected onWeightsChanged(): void {}
 
     /** Run the layout until it converges or hits `maxIterations` */
     public compute(): Graph {
@@ -226,6 +315,7 @@ export abstract class BaseIterativeLayout extends GraphLayout implements Iterati
         while (done < maxIterations) {
             converged = this.advance();
             done++;
+            this.onIteration?.();
             if (converged || performance.now() >= deadline) break;
         }
         const ms = performance.now() - start;
@@ -314,6 +404,15 @@ export abstract class BaseIterativeLayout extends GraphLayout implements Iterati
 
     /** Nothing to carry over by default; layouts with cooling override this */
     public warmStartFrom(_other: IterativeLayout): void {}
+
+    /** Positions live on the nodes, so there's nothing to do by default */
+    public adoptPositions(): void {}
+
+    get epoch(): number {
+        return 0;
+    }
+
+    public onIteration: (() => void) | null = null;
 
     /** Reset everything except positions. Subclasses extend this. */
     protected resetState(): void {

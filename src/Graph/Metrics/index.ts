@@ -14,6 +14,7 @@ export * from './Quality/Stress';
 export * from './Quality/NeighbourhoodPreservation';
 export * from './Compound/QualityScale';
 export * from './Compound/CompoundQualityMetric';
+export * from './Stability/StabilityMonitor';
 
 const crossings = new EdgeCrossingsMetric();
 const edgeLength = new EdgeLengthVariationMetric();

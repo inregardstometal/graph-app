@@ -5,6 +5,8 @@ export class FlatNode {
     public id: string;
     public r: Vec2D = new Vec2D();
     public v: Vec2D = new Vec2D();
+    /** Effective mass in the layout's forces (see Node.data.mass); 1 for a plain node */
+    public mass = 1;
 
     constructor(id: string) {
         this.id = id;

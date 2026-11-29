@@ -217,8 +217,9 @@ export class FRLayout extends ForceDirectedLayout {
      * Add the repulsive force on every node into the force buffers.
      *
      * Exact: each pair is visited once and receives equal and opposite forces.
-     * The force is inverse-square in distance (floored at `minDist`), and
-     * coincident nodes are pushed apart in a random direction.
+     * The force is inverse-square in distance (floored at `minDist`), scaled
+     * by the product of the two masses, and coincident nodes are pushed apart
+     * in a random direction.
      */
     protected accumulateRepulsiveForces(
         fx: Float64Array,
@@ -229,9 +230,11 @@ export class FRLayout extends ForceDirectedLayout {
         const strength = this._C * this._K_squared;
         const minDist = this._minDist;
         const gross = this.grossForce;
+        const mass = this.mass;
 
         for (let i = 0; i < n; i++) {
             const ri = nodes[i].r;
+            const mi = mass[i];
             for (let j = i + 1; j < n; j++) {
                 const rj = nodes[j].r;
                 let dx = ri.x - rj.x;
@@ -246,7 +249,7 @@ export class FRLayout extends ForceDirectedLayout {
                 }
 
                 const len = dist < minDist ? minDist : dist;
-                const magnitude = strength / (len * len);
+                const magnitude = (strength * mi * mass[j]) / (len * len);
                 const scalar = magnitude / dist;
                 gross[i] += magnitude;
                 gross[j] += magnitude;
@@ -259,7 +262,12 @@ export class FRLayout extends ForceDirectedLayout {
     }
 
     /**
-     * Add the spring (attractive) force along every edge into the force buffers.
+     * Add the spring (attractive) force along every edge into the force
+     * buffers, scaled by the edge's weight.
+     *
+     * With repulsion scaled by mass, two nodes joined by one edge rest about
+     * `K · ∛(C · mᵢ · mⱼ / w)` apart: a group sits further from its neighbours
+     * the more it holds, and closer the more edges tie them.
      */
     protected accumulateSpringForces(fx: Float64Array, fy: Float64Array): void {
         const nodes = this.nodes;
@@ -269,8 +277,10 @@ export class FRLayout extends ForceDirectedLayout {
 
         for (let i = 0; i < nodes.length; i++) {
             const ri = nodes[i].r;
-            for (const j of this.neighbors[i]) {
-                const rj = nodes[j].r;
+            const neighbors = this.neighbors[i];
+            const weights = this.neighborWeights[i];
+            for (let k = 0; k < neighbors.length; k++) {
+                const rj = nodes[neighbors[k]].r;
                 const dx = ri.x - rj.x;
                 const dy = ri.y - rj.y;
                 const dist = Math.sqrt(dx * dx + dy * dy);
@@ -279,7 +289,7 @@ export class FRLayout extends ForceDirectedLayout {
                 }
 
                 const len = dist < minDist ? minDist : dist;
-                const magnitude = len / K;
+                const magnitude = (weights[k] * len) / K;
                 const scalar = -magnitude / dist;
                 gross[i] += magnitude;
                 fx[i] += dx * scalar;

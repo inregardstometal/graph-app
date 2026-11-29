@@ -2,7 +2,7 @@ import styled from '@emotion/styled';
 import { memo } from 'react';
 import { accentGradient, colors, fonts, glass, radius } from '../../UI/theme';
 import { Sparkline } from '../../UI/Sparkline';
-import { layoutMetrics, qualityMetric } from 'Graph';
+import { layoutMetrics, qualityMetric, type StabilityLevel, type StabilityReport } from 'Graph';
 import { formatMetricValue, formatNormalized, formatQuality, type MetricRecords } from '../Panel/MetricsPanel';
 
 import type { SimStatus } from '../Simulation/protocol';
@@ -19,6 +19,8 @@ export interface SimStats {
     stalePatience: number;
     /** Algorithm-specific state, e.g. Monte Carlo progress */
     details: Readonly<Record<string, number | string>>;
+    /** How well-behaved the dynamics are */
+    stability: StabilityReport;
 }
 
 export interface SelectedNode {
@@ -39,7 +41,82 @@ const statusMeta: Record<SimStatus, { label: string; color: string }> = {
     solving: { label: 'Solving', color: colors.accent },
     converged: { label: 'Converged', color: colors.accent2 },
     limit: { label: 'Max iterations', color: colors.warning },
+    diverged: { label: 'Diverged', color: colors.danger },
 };
+
+const stabilityColor: Record<StabilityLevel, string> = {
+    unknown: colors.faint,
+    stable: colors.success,
+    unsettled: colors.warning,
+    unstable: colors.danger,
+};
+
+/** A traffic light: red, yellow, green, with the current level lit */
+const Lights = styled.span<{ tone: string }>`
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    text-transform: none;
+    letter-spacing: 0;
+    cursor: help;
+
+    i {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.1);
+        transition: background 200ms ease, box-shadow 200ms ease;
+    }
+    i.on {
+        box-shadow: 0 0 7px currentColor;
+    }
+    span {
+        /* Wide enough for the longest state ("oscillating"), so the dots stay put */
+        width: 9.5ch;
+        margin-left: 3px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-size: 11px;
+        font-weight: 600;
+        color: ${(p) => p.tone};
+    }
+`;
+
+const lightOrder: { level: StabilityLevel; color: string }[] = [
+    { level: 'unstable', color: colors.danger },
+    { level: 'unsettled', color: colors.warning },
+    { level: 'stable', color: colors.success },
+];
+
+const num = (v: number, digits = 2) => (Number.isFinite(v) ? v.toFixed(digits) : '∞');
+
+function StabilityLight({ report }: { report: StabilityReport }) {
+    const tone = stabilityColor[report.level];
+    const title =
+        report.level === 'unknown'
+            ? 'Stability: watching the first iterations'
+            : [
+                  `Stability: ${report.state} (${report.level})`,
+                  `Energy oscillation ${num(report.oscillation)}: 0 is a steady descent, 1 back-and-forth going nowhere`,
+                  `Energy trend ${num(report.trend)} decades per 100 iterations`,
+                  report.swingRatio === null
+                      ? 'Swing/traction: not available for this layout'
+                      : `Swing/traction ${num(report.swingRatio)}: above 1, nodes reverse direction more than they progress`,
+                  `Over the last ${report.window} iterations`,
+              ].join('\n');
+    return (
+        <Lights tone={tone} title={title} aria-label={`Stability: ${report.level === 'unknown' ? 'not yet known' : report.state}`}>
+            {lightOrder.map(({ level, color }) => (
+                <i
+                    key={level}
+                    className={report.level === level ? 'on' : undefined}
+                    style={report.level === level ? { background: color, color } : undefined}
+                />
+            ))}
+            <span>{report.level === 'unknown' ? '—' : report.state}</span>
+        </Lights>
+    );
+}
 
 const Root = styled.div`
     ${glass}
@@ -182,14 +259,26 @@ const QualityMeter = styled.div<{ value: number; dim: boolean }>`
     }
 `;
 
+/**
+ * Label | stability light | value, each in a fixed slot so nothing shifts as
+ * the state text or the energy reading changes length
+ */
 const ChartLabel = styled.div`
-    display: flex;
-    justify-content: space-between;
+    display: grid;
+    grid-template-columns: 1fr auto 7ch;
+    align-items: center;
+    white-space: nowrap;
     font-size: 10.5px;
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: ${colors.faint};
     margin-bottom: 4px;
+`;
+
+/** Right-aligned, equal-width digits: the reading changes without jiggling */
+const EnergyValue = styled.span`
+    text-align: right;
+    font-variant-numeric: tabular-nums;
 `;
 
 const MetricRows = styled.dl`
@@ -234,17 +323,19 @@ const DetailGrid = styled.dl`
         min-width: 0;
     }
     dt {
+        flex-shrink: 0;
         color: ${colors.muted};
         white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
     }
     dd {
         margin: 0;
+        min-width: 0;
         font-family: ${fonts.mono};
         color: ${colors.text};
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
 `;
 
@@ -368,9 +459,17 @@ function StatsHudImpl({ stats, history, nodes, edges, selected, metrics, metrics
 
             <ChartLabel>
                 <span>log₁₀ energy</span>
-                <span>{history.length > 0 ? history[history.length - 1].toFixed(2) : '—'}</span>
+                <StabilityLight report={stats.stability} />
+                <EnergyValue>{history.length > 0 ? history[history.length - 1].toFixed(2) : '—'}</EnergyValue>
             </ChartLabel>
-            <Sparkline values={history} width={268} height={46} label="Energy over time" />
+            <Sparkline
+                values={history}
+                width={268}
+                height={46}
+                label="Energy over time"
+                // The plot turns yellow or red with the stability, where oscillation shows
+                tone={stats.stability.level === 'unsettled' || stats.stability.level === 'unstable' ? stabilityColor[stats.stability.level] : undefined}
+            />
 
             {computed.length > 0 && (
                 <MetricRows aria-label="Layout metrics">

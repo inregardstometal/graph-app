@@ -4,7 +4,9 @@ import { sdfCircle, type FragmentLayer } from 'sigma/rendering';
 import { colors } from '../../UI/theme';
 import type { DisplayParams } from '../params';
 import type { GraphView, RendererKind, ScreenRect, ViewEvents, ViewGraph } from './GraphView';
-import { groupRadiusScale, pickColors } from './picking';
+import { ALWAYS_LABEL_GROUPS, pickColors } from './picking';
+import { groupScale } from './nodeSizing';
+import { levelOverlay } from './levelOverlay';
 
 /** Graph attribute value meaning "use the static color" rather than the heat ramp */
 const STATIC = -2;
@@ -62,13 +64,24 @@ interface NodeAttributes {
     /** A compound node standing for `leafCount` ground-truth nodes */
     group: boolean;
     leafCount: number;
+    /** Drawn for a multilevel layout's coarse node of this many ground-truth nodes (0: not) */
+    levelLeaves: number;
+    /** Hidden while a multilevel layout's coarse level is shown */
+    hidden: boolean;
 }
 
 interface EdgeAttributes {
     /** A stand-in for `weight` ground-truth edges hidden by grouping */
     synthetic: boolean;
     weight: number;
+    hidden: boolean;
 }
+
+/** Drawn as a compound node: a group, or a coarse node of a multilevel layout */
+const asGroup = (a: NodeAttributes) => a.group || a.levelLeaves > 0;
+const leavesOf = (a: NodeAttributes) => (a.levelLeaves > 0 ? a.levelLeaves : a.leafCount);
+/** Keys of the stand-in edges a coarse level adds (outside the edge id space) */
+const LEVEL_EDGE = '__coarse-level__:';
 
 interface NodeState {
     inRegion: boolean;
@@ -103,6 +116,15 @@ export class SigmaView implements GraphView {
     private dragged: number | null = null;
     private selected: string | null = null;
     private heatOn = false;
+    /** Diameter of a plain node, in graph units */
+    private nodeDiameter: number;
+    private compoundAware = true;
+    /** Few enough groups to always label them */
+    private labelGroups = false;
+    private groupsInGraph = 0;
+    /** The graph as given, for drawing coarse levels over it */
+    private view: Pick<ViewGraph, 'ids' | 'edges' | 'nodes'> = { ids: [], edges: [] };
+    private levelEdges: string[] = [];
     private readonly pickedNodes = new Set<string>();
     private readonly pickedEdges = new Set<string>();
     /** Shift-drag selection box, in viewport pixels */
@@ -115,6 +137,7 @@ export class SigmaView implements GraphView {
         display: DisplayParams
     ) {
         this.display = display;
+        this.nodeDiameter = display.nodeSize;
         // Styles read `this.display` when evaluated (arrow functions keep
         // `this`), so display changes only need a refresh
         this.sigma = new Sigma(this.graph, container, {
@@ -134,21 +157,31 @@ export class SigmaView implements GraphView {
                     heat: (a: NodeAttributes) => (this.heatOn ? a.heat : STATIC),
                     color: (a: NodeAttributes) => a.color,
                     // Sizes are radii in graph units, like cytoscape's diameters
+                    visibility: (a: NodeAttributes) => (a.hidden ? 'hidden' : 'visible'),
                     size: (a: NodeAttributes) => {
-                        const r = this.display.nodeSize / 2;
-                        if (a.group) return r * groupRadiusScale(a.leafCount);
+                        const r = this.nodeDiameter / 2;
+                        if (asGroup(a)) return r * groupScale(leavesOf(a), this.compoundAware);
                         // Hot nodes grow so hot spots stand out zoomed out
                         return this.heatOn && a.heat >= 0 ? r * (0.7 + 0.9 * a.heat) : r;
                     },
                     opacity: (_a: NodeAttributes, s: NodeStyleState, g: { hasHighlighted: boolean }) =>
                         g.hasHighlighted && !s.isHighlighted ? 0.25 : 1,
-                    // Groups are always labelled with how many nodes they hold
+                    // A handful of groups are always labelled with how many
+                    // nodes they hold; many follow the label setting, thinned
+                    // out where they'd overlap
                     label: (a: NodeAttributes) =>
-                        a.group ? `${a.label} · ${a.leafCount}` : this.display.showLabels ? a.label : '',
+                        a.levelLeaves > 0 && (this.labelGroups || this.display.showLabels)
+                            ? `${a.levelLeaves}`
+                            : a.group && (this.labelGroups || this.display.showLabels)
+                            ? `${a.label} · ${a.leafCount}`
+                            : this.display.showLabels
+                              ? a.label
+                              : '',
                     labelColor: colors.muted,
-                    labelVisibility: (a: NodeAttributes) => (a.group ? 'visible' : this.display.showLabels ? 'auto' : 'hidden'),
+                    labelVisibility: (a: NodeAttributes) =>
+                        asGroup(a) && this.labelGroups ? 'visible' : this.display.showLabels ? 'auto' : 'hidden',
                     backdropVisibility: (a: NodeAttributes, s: NodeStyleState) =>
-                        s.isSelected || s.isPicked || s.inRegion || s.isDragged || a.group ? 'visible' : 'hidden',
+                        s.isSelected || s.isPicked || s.inRegion || s.isDragged || asGroup(a) ? 'visible' : 'hidden',
                     backdropColor: (_a: NodeAttributes, s: NodeStyleState) =>
                         s.isSelected
                             ? 'rgba(208, 124, 255, 0.45)'
@@ -157,17 +190,18 @@ export class SigmaView implements GraphView {
                               : s.inRegion || s.isDragged
                                 ? 'rgba(255, 179, 71, 0.6)'
                                 : pickColors.groupRing,
-                    backdropPadding: (_a: NodeAttributes, s: NodeStyleState) =>
-                        Math.max(3, this.display.nodeSize * (s.isPicked ? 0.5 : 0.35)),
+                    // Padding is in screen pixels, whatever the node size
+                    backdropPadding: (_a: NodeAttributes, s: NodeStyleState) => (s.isPicked ? 5 : 3.5),
                     backdropArea: 'node',
                     zIndex: (_a: NodeAttributes, s: NodeStyleState) => (s.isSelected ? 3 : s.isPicked ? 2 : s.inRegion ? 1 : 0),
                 },
                 edges: {
+                    visibility: (a: EdgeAttributes) => (a.hidden ? 'hidden' : 'visible'),
                     color: (a: EdgeAttributes, s: EdgeStyleState) =>
                         s.isPicked ? pickColors.edge : s.isHighlighted ? colors.accent2 : a.synthetic ? pickColors.synthetic : colors.edge,
                     // Stand-in edges thicken with the number of edges they replace
                     size: (a: EdgeAttributes, s: EdgeStyleState) => {
-                        const base = Math.max(0.75, this.display.nodeSize / (s.isHighlighted || s.isPicked ? 7 : 12));
+                        const base = this.nodeDiameter / (s.isHighlighted || s.isPicked ? 7 : 12);
                         return a.synthetic ? base * (1 + Math.log2(a.weight)) : base;
                     },
                     opacity: (a: EdgeAttributes, s: EdgeStyleState, g: { hasHighlighted: boolean }) =>
@@ -257,6 +291,22 @@ export class SigmaView implements GraphView {
             if (event.original.shiftKey) preventSigmaDefault();
         });
         sigma.on('resize', () => events.onResize());
+
+        // Right-click menus
+        const at = (event: { original: MouseEvent | TouchEvent }) => {
+            const e = event.original as MouseEvent;
+            return [e.clientX, e.clientY] as const;
+        };
+        sigma.on('rightClickNode', ({ node, event }) => {
+            const i = this.indexById.get(node);
+            if (i !== undefined) events.onContextMenu({ kind: 'node', index: i }, ...at(event));
+        });
+        sigma.on('rightClickEdge', ({ edge, event }) => {
+            const i = this.edgeIndexById.get(edge);
+            if (i !== undefined) events.onContextMenu({ kind: 'edge', index: i }, ...at(event));
+        });
+        sigma.on('rightClickStage', ({ event }) => events.onContextMenu({ kind: 'stage' }, ...at(event)));
+        this.sigma.getContainer().addEventListener('contextmenu', (e) => e.preventDefault());
 
         // Shift-drag on the stage draws a selection box instead of panning
         sigma.on('downStage', ({ event }) => {
@@ -377,15 +427,22 @@ export class SigmaView implements GraphView {
                 heat: STATIC,
                 group,
                 leafCount: meta?.leafCount ?? 1,
+                levelLeaves: 0,
+                hidden: false,
             });
         });
         for (const edge of view.edges) {
             graph.addEdgeWithKey(edge.id, view.ids[edge.source], view.ids[edge.target], {
                 synthetic: edge.synthetic ?? false,
                 weight: edge.weight ?? 1,
+                hidden: false,
             });
         }
         this.ids = view.ids;
+        this.view = view;
+        this.levelEdges = [];
+        this.groupsInGraph = view.nodes?.filter((n) => n.kind === 'group').length ?? 0;
+        this.labelGroups = this.groupsInGraph <= ALWAYS_LABEL_GROUPS;
         this.indexById = new Map(view.ids.map((id, i) => [id, i]));
         this.edgeIds = view.edges.map((e) => e.id);
         this.edgeIndexById = new Map(view.edges.map((e, i) => [e.id, i]));
@@ -397,6 +454,41 @@ export class SigmaView implements GraphView {
         this.box = null;
         this.drawBox();
         // Index the new nodes now: later position updates assume they exist
+        this.sigma.refresh();
+    }
+
+    setLevelGroups(groupOf: Int32Array | null): void {
+        const { graph, view } = this;
+        for (const key of this.levelEdges) if (graph.hasEdge(key)) graph.dropEdge(key);
+        this.levelEdges = [];
+        const overlay = groupOf && groupOf.length === view.ids.length ? levelOverlay(view, groupOf) : null;
+
+        let i = 0;
+        graph.updateEachNodeAttributes(
+            (_key, attributes) => {
+                attributes.levelLeaves = overlay ? overlay.leafCount[i] : 0;
+                attributes.hidden = overlay ? overlay.nodeHidden[i] === 1 : false;
+                attributes.color = this.staticColor(attributes.degree, asGroup(attributes));
+                i++;
+                return attributes;
+            },
+            { attributes: ['levelLeaves', 'hidden', 'color'] }
+        );
+        const edgeIndex = this.edgeIndexById;
+        graph.updateEachEdgeAttributes(
+            (key, attributes) => {
+                const e = edgeIndex.get(key);
+                attributes.hidden = overlay !== null && e !== undefined && overlay.edgeHidden[e] === 1;
+                return attributes;
+            },
+            { attributes: ['hidden'] }
+        );
+        overlay?.standIns.forEach(({ source, target, weight }, k) => {
+            const key = `${LEVEL_EDGE}${k}`;
+            graph.addEdgeWithKey(key, view.ids[source], view.ids[target], { synthetic: true, weight, hidden: false });
+            this.levelEdges.push(key);
+        });
+        this.labelGroups = (overlay ? overlay.groupCount : this.groupsInGraph) <= ALWAYS_LABEL_GROUPS;
         this.sigma.refresh();
     }
 
@@ -434,11 +526,18 @@ export class SigmaView implements GraphView {
         this.display = display;
         this.graph.updateEachNodeAttributes(
             (_key, attributes) => {
-                attributes.color = this.staticColor(attributes.degree, attributes.group);
+                attributes.color = this.staticColor(attributes.degree, asGroup(attributes));
                 return attributes;
             },
             { attributes: ['color'] }
         );
+        this.sigma.refresh();
+    }
+
+    setNodeSize(size: number, compoundAware: boolean): void {
+        if (size === this.nodeDiameter && compoundAware === this.compoundAware) return;
+        this.nodeDiameter = size;
+        this.compoundAware = compoundAware;
         this.sigma.refresh();
     }
 
@@ -478,7 +577,7 @@ export class SigmaView implements GraphView {
             if (y > maxY) maxY = y;
         });
         // Leave room for node radii, as cytoscape's bounding box does
-        const r = this.display.nodeSize / 2;
+        const r = this.nodeDiameter / 2;
         minX -= r;
         maxX += r;
         minY -= r;

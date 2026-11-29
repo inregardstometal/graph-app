@@ -418,3 +418,58 @@ describe('SimulationHost structure events', () => {
         h.dispose();
     });
 });
+
+describe('expanding groups', () => {
+    it('dissolves a group and everything nested in it, leaving other groups alone', () => {
+        const core = new SimulationCore(recorder().listener);
+        core.load(specOf(GraphGen.grid(3, 3)), params, quietMetrics, degree);
+        const [a, b, c, d, e] = core.viewSpec().ids;
+        core.group([a, b], []);
+        const inner = core.lastChange.created[0];
+        core.group([inner, c], []);
+        const outer = core.lastChange.created[0];
+        core.group([d, e], []);
+        core.expand([outer]);
+        expect(core.viewSpec().ids).toEqual(expect.arrayContaining([a, b, c]));
+        expect(core.hierarchySpec().groups).toHaveLength(1);
+    });
+});
+
+describe('stability monitoring', () => {
+    it('reports a well-behaved run as stable', () => {
+        const core = new SimulationCore(recorder().listener);
+        core.load(specOf(GraphGen.grid(8, 8)), params, quietMetrics, degree);
+        core.shuffle();
+        core.run('continuous');
+        // The first iterations after a shuffle really are jumpy (and may be
+        // flagged); once past them, the run stays green
+        const levels: string[] = [];
+        for (let i = 0; i < 20; i++) {
+            core.advance(20, Infinity);
+            levels.push(core.snapshot().stability.level);
+        }
+        expect(levels.slice(5)).toEqual(levels.slice(5).map(() => 'stable'));
+    });
+
+    it('flags a run that blows up, and stops it as diverged instead of crashing', () => {
+        const core = new SimulationCore(recorder().listener);
+        const wild: LayoutParams = { ...params, algorithm: 'fr', coolingFactor: 1, initStepSize: 20 };
+        core.load(specOf(GraphGen.grid(6, 6)), wild, quietMetrics, degree);
+        core.shuffle();
+        core.run('continuous');
+        core.advance(40, Infinity);
+        expect(core.snapshot().stability).toMatchObject({ level: 'unstable', state: 'diverging' });
+        for (let i = 0; i < 100 && core.mode !== 'idle'; i++) core.advance(50, Infinity);
+        // Positions eventually stop being finite; the run stops
+        if (core.mode === 'idle') expect(core.status).toBe('diverged');
+    });
+
+    it('starts over after a kick, so the jump isn’t counted as instability', () => {
+        const core = new SimulationCore(recorder().listener);
+        core.load(specOf(GraphGen.grid(8, 8)), params, quietMetrics, degree);
+        core.run('continuous');
+        core.advance(30, Infinity);
+        core.kick();
+        expect(core.snapshot().stability.level).toBe('unknown');
+    });
+});

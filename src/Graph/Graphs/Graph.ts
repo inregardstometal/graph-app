@@ -1,6 +1,11 @@
 export interface Node {
     data: {
         id: string;
+        /**
+         * How many original nodes this node stands for (a compound node made by
+         * coarsening); 1 when omitted. Layouts can give heavier nodes more room.
+         */
+        mass?: number;
     };
     position?: {
         x: number;
@@ -13,6 +18,11 @@ export interface Edge {
         id: string;
         source: string;
         target: string;
+        /**
+         * How many original edges this edge stands for (a stand-in made by
+         * coarsening); 1 when omitted. Layouts can pull harder along heavier edges.
+         */
+        weight?: number;
     };
 }
 
@@ -52,7 +62,7 @@ export class Graph {
                 const targetIndex = this.nodes.findIndex(
                     (node) => node.data.id === edge.data.target
                 );
-                if (sourceIndex === -1) {
+                if (targetIndex === -1) {
                     throw new Error(
                         `target of edge: ${edge.data.id} was not in the graph`
                     );

@@ -6,12 +6,14 @@ interface Props {
     width: number;
     height: number;
     label: string;
+    /** A solid colour instead of the accent gradient (e.g. to signal a warning) */
+    tone?: string;
 }
 
 /**
  * Minimal area + line chart, auto-scaled to the values' range
  */
-export function Sparkline({ values, width, height, label }: Props) {
+export function Sparkline({ values, width, height, label, tone }: Props) {
     // Unique gradient ids so several sparklines can share a page
     const id = useId();
 
@@ -37,17 +39,17 @@ export function Sparkline({ values, width, height, label }: Props) {
         <svg width={width} height={height} aria-label={label}>
             <defs>
                 <linearGradient id={`${id}-stroke`} x1="0" x2="1">
-                    <stop offset="0%" stopColor={colors.accent} />
-                    <stop offset="100%" stopColor={colors.accent2} />
+                    <stop offset="0%" stopColor={tone ?? colors.accent} />
+                    <stop offset="100%" stopColor={tone ?? colors.accent2} />
                 </linearGradient>
                 <linearGradient id={`${id}-fill`} x1="0" x2="0" y1="0" y2="1">
-                    <stop offset="0%" stopColor={colors.accent} stopOpacity={0.28} />
-                    <stop offset="100%" stopColor={colors.accent} stopOpacity={0} />
+                    <stop offset="0%" stopColor={tone ?? colors.accent} stopOpacity={0.28} />
+                    <stop offset="100%" stopColor={tone ?? colors.accent} stopOpacity={0} />
                 </linearGradient>
             </defs>
             <path d={`${line}L${width},${height}L0,${height}Z`} fill={`url(#${id}-fill)`} />
             <path d={line} fill="none" stroke={`url(#${id}-stroke)`} strokeWidth={1.75} strokeLinejoin="round" />
-            <circle cx={lastX} cy={lastY} r={3} fill={colors.accent2} />
+            <circle cx={lastX} cy={lastY} r={3} fill={tone ?? colors.accent2} />
         </svg>
     );
 }

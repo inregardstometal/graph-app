@@ -1,4 +1,4 @@
-import { SpectralLayout, laplacianOperator, type SpectralProblem } from './SpectralLayout';
+import { SpectralLayout, laplacianOperator, weightedDegrees, type ComponentGraph, type SpectralProblem } from './SpectralLayout';
 
 /**
  * Koren's degree-normalized spectral layout ("Drawing graphs by
@@ -11,12 +11,15 @@ import { SpectralLayout, laplacianOperator, type SpectralProblem } from './Spect
  * {@link LaplacianLayout}, especially on graphs with very uneven degrees.
  * Equivalent to the eigenvectors of the random-walk matrix D⁻¹A with the
  * largest eigenvalues.
+ *
+ * On a coarsened graph, L and D are weighted by the edges each stand-in edge
+ * replaces.
  */
 export class DegreeNormalizedLayout extends SpectralLayout {
-    protected buildProblem(adjacency: readonly (readonly number[])[]): SpectralProblem {
+    protected buildProblem({ adjacency, weights }: ComponentGraph): SpectralProblem {
         return {
-            stiffness: laplacianOperator(adjacency),
-            mass: Float64Array.from(adjacency, (neighbors) => neighbors.length),
+            stiffness: laplacianOperator(adjacency, weights),
+            mass: weightedDegrees(weights),
         };
     }
 }

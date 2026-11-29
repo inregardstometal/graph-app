@@ -1,5 +1,6 @@
 import type { CoarseningAlgorithm, CoarseningOptions } from './CoarseningAlgorithm';
 import { ManualGrouping } from './ManualGrouping';
+import { HeavyEdgeMatching, LouvainCommunities, StructuralFolding } from './Algorithms';
 
 /**
  * Coarsening algorithms by id, for picking one by name across a worker
@@ -24,3 +25,6 @@ export function coarseningAlgorithms(): CoarseningAlgorithm[] {
 }
 
 registerCoarseningAlgorithm(new ManualGrouping());
+registerCoarseningAlgorithm(new StructuralFolding());
+registerCoarseningAlgorithm(new LouvainCommunities());
+registerCoarseningAlgorithm(new HeavyEdgeMatching());

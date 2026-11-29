@@ -18,12 +18,19 @@
 export interface IndexedGraph {
     readonly ids: readonly string[];
     readonly edges: readonly IndexedGraphEdge[];
+    /**
+     * Mass of each node (e.g. when the graph is itself coarsened); all ones
+     * when omitted. Groups' masses sum their members'.
+     */
+    readonly masses?: ArrayLike<number>;
 }
 
 export interface IndexedGraphEdge {
     readonly id: string;
     readonly source: number;
     readonly target: number;
+    /** 1 when omitted; stand-in edges' weights sum their members' */
+    readonly weight?: number;
 }
 
 /** One group: a compound node standing for its children */
@@ -60,15 +67,19 @@ export interface CoarseNode {
     readonly label: string;
     /** Ground-truth nodes it stands for (1 for a ground-truth node) */
     readonly leafCount: number;
+    /** Total mass of those nodes (equal to leafCount unless the ground truth has masses) */
+    readonly mass: number;
     /** Levels of grouping below it (0 for a ground-truth node) */
     readonly height: number;
     /** Direct children (0 for a ground-truth node) */
     readonly childCount: number;
+    /** Total weight of the ground-truth edges hidden inside it (their count, for unit weights) */
+    readonly internalEdges: number;
 }
 
 /** A visible edge of a coarsened graph */
 export interface CoarseEdge extends IndexedGraphEdge {
-    /** Ground-truth edges it stands for */
+    /** Total weight of the ground-truth edges it stands for (their count, for unit weights) */
     readonly weight: number;
     readonly members: readonly string[];
     /** True for a stand-in edge; false for a ground-truth edge shown as is */
@@ -305,22 +316,13 @@ export class GraphHierarchy {
             ids.push(root);
         }
 
-        const nodes: CoarseNode[] = ids.map((id) => {
-            const group = this.groups.get(id);
-            if (!group) return { id, kind: 'node', label: id, leafCount: 1, height: 0, childCount: 0 };
-            return {
-                id,
-                kind: 'group',
-                label: group.label,
-                leafCount: this.leavesOf(id).length,
-                height: this.heightOf(id),
-                childCount: group.children.length,
-            };
-        });
-
+        const internal = new Float64Array(ids.length);
+        const mass = new Float64Array(ids.length);
+        base.ids.forEach((_, i) => (mass[index.get(rootIds[i])!] += base.masses?.[i] ?? 1));
         const edges: CoarseEdge[] = [];
-        const folded = new Map<string, { source: number; target: number; members: string[] }>();
+        const folded = new Map<string, { source: number; target: number; members: string[]; weight: number }>();
         for (const edge of base.edges) {
+            const w = edge.weight ?? 1;
             const a = rootIds[edge.source];
             const b = rootIds[edge.target];
             const sourceVisible = a === base.ids[edge.source];
@@ -331,22 +333,45 @@ export class GraphHierarchy {
                     id: edge.id,
                     source: index.get(a)!,
                     target: index.get(b)!,
-                    weight: 1,
+                    weight: w,
                     members: [edge.id],
                     synthetic: false,
                 });
                 continue;
             }
-            if (a === b) continue; // inside a group
+            if (a === b) {
+                // Inside a group
+                internal[index.get(a)!] += w;
+                continue;
+            }
             const [s, t] = index.get(a)! <= index.get(b)! ? [a, b] : [b, a];
             const key = syntheticEdgeId(s, t);
             const entry = folded.get(key);
-            if (entry) entry.members.push(edge.id);
-            else folded.set(key, { source: index.get(s)!, target: index.get(t)!, members: [edge.id] });
+            if (entry) {
+                entry.members.push(edge.id);
+                entry.weight += w;
+            } else {
+                folded.set(key, { source: index.get(s)!, target: index.get(t)!, members: [edge.id], weight: w });
+            }
         }
-        for (const [id, { source, target, members }] of folded) {
-            edges.push({ id, source, target, weight: members.length, members, synthetic: true });
+        for (const [id, { source, target, members, weight }] of folded) {
+            edges.push({ id, source, target, weight, members, synthetic: true });
         }
+
+        const nodes: CoarseNode[] = ids.map((id, i) => {
+            const group = this.groups.get(id);
+            if (!group) return { id, kind: 'node', label: id, leafCount: 1, mass: mass[i], height: 0, childCount: 0, internalEdges: 0 };
+            return {
+                id,
+                kind: 'group',
+                label: group.label,
+                leafCount: this.leavesOf(id).length,
+                mass: mass[i],
+                height: this.heightOf(id),
+                childCount: group.children.length,
+                internalEdges: internal[i],
+            };
+        });
 
         this.cached = { ids, nodes, edges };
         return this.cached;

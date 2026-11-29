@@ -23,19 +23,61 @@ export interface SpectralProblem {
     readonly mass: Float64Array;
 }
 
-/** Laplacian `L = D − A` of a graph given as adjacency lists (one entry per edge) */
-export function laplacianOperator(adjacency: readonly (readonly number[])[]): SymmetricOperator {
+/**
+ * Laplacian `L = D − A` of a graph given as adjacency lists (one entry per
+ * edge), weighted when `weights` (aligned with `adjacency`) is given: then
+ * `A` holds edge weights and `D` the weighted degrees
+ */
+export function laplacianOperator(
+    adjacency: readonly (readonly number[])[],
+    weights?: readonly (readonly number[])[]
+): SymmetricOperator {
+    if (!weights) {
+        return {
+            size: adjacency.length,
+            apply(x, out) {
+                for (let i = 0; i < adjacency.length; i++) {
+                    const neighbors = adjacency[i];
+                    let sum = 0;
+                    for (let k = 0; k < neighbors.length; k++) sum += x[neighbors[k]];
+                    out[i] = neighbors.length * x[i] - sum;
+                }
+            },
+        };
+    }
+    const degree = weightedDegrees(weights);
     return {
         size: adjacency.length,
         apply(x, out) {
             for (let i = 0; i < adjacency.length; i++) {
                 const neighbors = adjacency[i];
+                const w = weights[i];
                 let sum = 0;
-                for (let k = 0; k < neighbors.length; k++) sum += x[neighbors[k]];
-                out[i] = neighbors.length * x[i] - sum;
+                for (let k = 0; k < neighbors.length; k++) sum += w[k] * x[neighbors[k]];
+                out[i] = degree[i] * x[i] - sum;
             }
         },
     };
+}
+
+/** Sum of each node's edge weights */
+export const weightedDegrees = (weights: readonly (readonly number[])[]) =>
+    Float64Array.from(weights, (w) => w.reduce((sum, v) => sum + v, 0));
+
+/**
+ * One connected component as the eigenproblem sees it, in local indices.
+ *
+ * For a coarsened graph this is exactly the coarse (Galerkin) problem: with P
+ * mapping original nodes to their groups, the coarse Laplacian `Pᵀ L P` is the
+ * weighted Laplacian of the stand-in edges, and `Pᵀ P` is the diagonal of
+ * node masses.
+ */
+export interface ComponentGraph {
+    readonly adjacency: readonly (readonly number[])[];
+    /** Aligned with `adjacency`: edge weights (all ones unless compound-aware) */
+    readonly weights: readonly (readonly number[])[];
+    /** Node masses (all ones unless compound-aware) */
+    readonly mass: Float64Array;
 }
 
 /** One connected component, in local indices, and its eigenproblem state */
@@ -121,7 +163,12 @@ export abstract class SpectralLayout extends BaseIterativeLayout {
     }
 
     /** Build the eigenproblem for one connected component */
-    protected abstract buildProblem(adjacency: readonly (readonly number[])[]): SpectralProblem;
+    protected abstract buildProblem(component: ComponentGraph): SpectralProblem;
+
+    /** Masses or weights changed (compound awareness toggled): rebuild the eigenproblems */
+    protected override onWeightsChanged(): void {
+        this.components = [];
+    }
 
     /** Components are built lazily: subclass fields aren't set up during super() */
     protected ensureComponents(): void {
@@ -141,10 +188,15 @@ export abstract class SpectralLayout extends BaseIterativeLayout {
             }
             const local = new Map(nodes.map((g, l) => [g, l]));
             const adjacency = nodes.map((g) => this.neighbors[g].map((j) => local.get(j)!));
+            const graph: ComponentGraph = {
+                adjacency,
+                weights: nodes.map((g) => this.neighborWeights[g]),
+                mass: Float64Array.from(nodes, (g) => this.mass[g]),
+            };
             this.components.push({
                 nodes,
                 adjacency,
-                problem: nodes.length >= 3 ? this.buildProblem(adjacency) : null,
+                problem: nodes.length >= 3 ? this.buildProblem(graph) : null,
                 eigenvalues: [0, 0],
                 residual: 0,
             });

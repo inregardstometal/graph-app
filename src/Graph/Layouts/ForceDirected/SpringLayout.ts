@@ -102,9 +102,12 @@ export class SpringLayout extends ForceDirectedLayout {
         const minDist = this._minDist;
         const gross = this.grossForce;
 
+        const mass = this.mass;
+
         for (let i = 0; i < n; i++) {
             const ri = nodes[i].r;
             const adjacent = this.adjacent[i];
+            const mi = mass[i];
             for (let j = i + 1; j < n; j++) {
                 if (adjacent.has(j)) continue;
                 const rj = nodes[j].r;
@@ -118,7 +121,8 @@ export class SpringLayout extends ForceDirectedLayout {
                     dist = 1;
                 }
                 const len = dist < minDist ? minDist : dist;
-                const magnitude = strength / (len * len);
+                // Compound nodes repel like the nodes they hold
+                const magnitude = (strength * mi * mass[j]) / (len * len);
                 const scalar = magnitude / dist;
                 gross[i] += magnitude;
                 gross[j] += magnitude;
@@ -130,24 +134,36 @@ export class SpringLayout extends ForceDirectedLayout {
         }
     }
 
-    /** `c1 · L · log(d / L)` along every edge: pulls when long, pushes when short */
+    /**
+     * `w · c1 · L · log(d / Lᵢⱼ)` along every edge: pulls when long, pushes
+     * when short. The rest length `Lᵢⱼ = L · (√mᵢ + √mⱼ) / 2` grows with the
+     * size of compound nodes (their extent grows like √mass), and a stand-in
+     * edge of weight w pulls like w springs.
+     */
     protected accumulateSpringForces(fx: Float64Array, fy: Float64Array): void {
         const nodes = this.nodes;
         const L = this._spacing;
         const minDist = Math.max(this._minDist, 1e-9);
         const gross = this.grossForce;
 
+        const mass = this.mass;
+
         for (let i = 0; i < nodes.length; i++) {
             const ri = nodes[i].r;
-            for (const j of this.neighbors[i]) {
+            const neighbors = this.neighbors[i];
+            const weights = this.neighborWeights[i];
+            const ri_extent = Math.sqrt(mass[i]);
+            for (let k = 0; k < neighbors.length; k++) {
+                const j = neighbors[k];
                 const rj = nodes[j].r;
                 const dx = ri.x - rj.x;
                 const dy = ri.y - rj.y;
                 const dist = Math.sqrt(dx * dx + dy * dy);
                 if (dist === 0) continue;
                 const len = dist < minDist ? minDist : dist;
-                // Positive (pull towards j) when longer than L
-                const pull = this._attraction * L * Math.log(len / L);
+                const rest = (L * (ri_extent + Math.sqrt(mass[j]))) / 2;
+                // Positive (pull towards j) when longer than the rest length
+                const pull = weights[k] * this._attraction * L * Math.log(len / rest);
                 const scalar = -pull / dist;
                 gross[i] += Math.abs(pull);
                 fx[i] += dx * scalar;

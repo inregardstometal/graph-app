@@ -4,6 +4,7 @@ import {
     GraphHierarchy,
     ManualGrouping,
     MonteCarloLayout,
+    MultilevelLayout,
     MultilevelCoarsener,
     defaultMultilevelOptions,
     flattenPositioned,
@@ -13,6 +14,8 @@ import {
     positionMapOf,
     qualityMetric,
     ungroupPositioned,
+    StabilityMonitor,
+    unknownStability,
     type CoarseningLevel,
     type HierarchySpec,
     type IndexedEdge,
@@ -100,6 +103,11 @@ export class SimulationCore {
     private _version = 0;
     private _snapVersion = 0;
 
+    /** Watches every iteration for oscillation and divergence */
+    private readonly stability = new StabilityMonitor();
+    private stabilityEpoch = -1;
+    private masses: Float64Array = new Float64Array(0);
+
     private lastScoreAt = -Infinity;
     private lastScoreMs = 0;
 
@@ -128,6 +136,10 @@ export class SimulationCore {
     /** Bumped whenever the visible graph changes (load, grouping) */
     get structureVersion() {
         return this._structureVersion;
+    }
+    /** A multilevel layout's current coarse level: each visible node's coarse node, or null */
+    get levelGroups(): Int32Array | null {
+        return this.layout instanceof MultilevelLayout ? this.layout.levelGroups : null;
     }
     get lastChange(): Readonly<StructureChange> {
         return this._lastChange;
@@ -179,10 +191,14 @@ export class SimulationCore {
         const params = this.params;
         if (!hierarchy || !params) return;
         const view = hierarchy.view();
-        // Nodes in view order, so index i is the same node on both sides
+        // Nodes in view order, so index i is the same node on both sides.
+        // Groups carry their size and stand-in edges their weight, for layouts
+        // that account for them.
         this.graph = new Graph({
-            nodes: view.ids.map((id) => Graph.node(id)),
-            edges: view.edges.map((e) => Graph.edge(e.id, view.ids[e.source], view.ids[e.target])),
+            nodes: view.nodes.map((n) => ({ data: { id: n.id, mass: n.leafCount } })),
+            edges: view.edges.map((e) => ({
+                data: { id: e.id, source: view.ids[e.source], target: view.ids[e.target], weight: e.weight },
+            })),
         });
         this.edges = view.edges.map((e) => [e.source, e.target] as IndexedEdge);
 
@@ -193,10 +209,12 @@ export class SimulationCore {
             layout.nodeList.forEach((node, i) => {
                 node.r = new Vec2D([positions[2 * i], positions[2 * i + 1]]);
             });
+            layout.adoptPositions();
             // Carry on gently from where the previous structure was
             if (previous) layout.warmStartFrom(previous);
         }
         this.layout = layout;
+        this.watch(layout);
         this.runStart = 0;
         this.configureObjective();
 
@@ -276,6 +294,24 @@ export class SimulationCore {
         });
     }
 
+    /** Dissolve visible groups and every group nested inside them */
+    expand(ids: readonly string[]): void {
+        this.restructure('ungroup', (hierarchy, positions) => {
+            let frontier = ids.filter((id) => hierarchy.isGroup(id) && hierarchy.isRoot(id));
+            if (frontier.length === 0) return null;
+            while (frontier.length > 0) {
+                const next: string[] = [];
+                for (const id of frontier) {
+                    for (const child of ungroupPositioned(hierarchy, id, positions, this.params?.spacing)) {
+                        if (hierarchy.isGroup(child)) next.push(child);
+                    }
+                }
+                frontier = next;
+            }
+            return { created: [] };
+        });
+    }
+
     /** Back to the ground-truth topology */
     flatten(): void {
         this.restructure('flatten', (hierarchy, positions) => {
@@ -307,6 +343,7 @@ export class SimulationCore {
             // Switch algorithm mid-run, carrying positions (and state, where
             // the algorithms share it) across
             this.layout = switchLayout(layout, this.graph, params);
+            this.watch(this.layout);
             this.configureObjective();
             this.layout.wake();
             return;
@@ -427,10 +464,17 @@ export class SimulationCore {
         // Running and solving stop at the layout's iteration budget
         const bounded = this._mode !== 'continuous';
         const left = bounded ? layout.iterationBudget - (layout.iteration - this.runStart) : Infinity;
-        const { iterations, converged } = layout.advanceWithin(
-            Math.max(0, Math.min(maxIterations, left)),
-            Math.max(0, deadline - performance.now())
-        );
+        let batch: { iterations: number; converged: boolean };
+        try {
+            batch = layout.advanceWithin(Math.max(0, Math.min(maxIterations, left)), Math.max(0, deadline - performance.now()));
+        } catch {
+            // Positions blew up (non-finite): stop rather than crash
+            this.stability.record(NaN);
+            this._mode = 'idle';
+            this._status = 'diverged';
+            return 0;
+        }
+        const { iterations, converged } = batch;
         this.counters.iterations += iterations;
         this.counters.layoutMs += layout.timing.lastBatchMs;
 
@@ -474,6 +518,24 @@ export class SimulationCore {
     private snap() {
         this._version++;
         this._snapVersion = this._version;
+        // A jump in positions isn't instability
+        this.stability.reset();
+    }
+
+    /** Feed every iteration of a layout to the stability monitor */
+    private watch(layout: IterativeLayout) {
+        this.stability.reset();
+        this.stabilityEpoch = layout.epoch;
+        this.masses = Float64Array.from(layout.nodeList, (n) => n.mass);
+        layout.onIteration = () => {
+            if (layout.epoch !== this.stabilityEpoch) {
+                this.stabilityEpoch = layout.epoch;
+                this.stability.reset();
+                this.masses = Float64Array.from(layout.nodeList, (n) => n.mass);
+            }
+            const signals = layout.nodeSignals;
+            this.stability.record(layout.energy, signals && signals.swing.length === this.masses.length ? signals : null, this.masses);
+        };
     }
 
     /*
@@ -583,6 +645,7 @@ export class SimulationCore {
             details: layout ? { ...layout.details } : {},
             region,
             regionKey: layout instanceof MonteCarloLayout ? `${layout.proposals}:${region.length}` : '',
+            stability: layout ? this.stability.assess() : unknownStability,
         };
     }
 

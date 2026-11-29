@@ -88,7 +88,7 @@ export class BHLayout extends FRLayout {
                     // or at the depth limit
                     for (const body of cell.bodies) {
                         if (body !== node) {
-                            this.repel(fx, fy, i, x - body.r.x, y - body.r.y, 1);
+                            this.repel(fx, fy, i, x - body.r.x, y - body.r.y, body.mass);
                         }
                     }
                     continue;
@@ -118,7 +118,8 @@ export class BHLayout extends FRLayout {
 
     /**
      * Add to node `i` the repulsion from a body of the given mass at
-     * displacement `(dx, dy)`. Same force law as {@link FRLayout}.
+     * displacement `(dx, dy)`. Same force law as {@link FRLayout}: scaled by
+     * both masses (a cell's mass is the sum of its bodies').
      */
     private repel(
         fx: Float64Array,
@@ -139,7 +140,7 @@ export class BHLayout extends FRLayout {
         }
 
         const len = dist < this._minDist ? this._minDist : dist;
-        const magnitude = (this._C * this._K_squared * mass) / (len * len);
+        const magnitude = (this._C * this._K_squared * this.mass[i] * mass) / (len * len);
         const scalar = magnitude / dist;
         this.grossForce[i] += magnitude;
         fx[i] += dx * scalar;

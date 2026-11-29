@@ -5,12 +5,14 @@ import { Vec2D } from '../../../../Utils';
  */
 export interface Body {
     r: Vec2D;
+    /** Weight in the cell aggregates; 1 when omitted */
+    mass?: number;
 }
 
 /**
  * A single square cell of a QuadTree.
  *
- * Every cell tracks the aggregate mass (number of bodies) and center of mass of
+ * Every cell tracks the aggregate mass (sum of body masses) and center of mass of
  * everything beneath it, which is what Barnes-Hut uses to approximate distant
  * groups of bodies as a single point.
  *
@@ -29,7 +31,7 @@ export class QuadCell<T extends Body> {
     /** depth of this cell in the tree (root is 0) */
     public readonly depth: number;
 
-    /** number of bodies contained in this cell and its descendants */
+    /** total mass of the bodies in this cell and its descendants (their count, for unit masses) */
     public mass = 0;
     /** x coordinate of the center of mass */
     public comX = 0;
@@ -100,10 +102,11 @@ export class QuadCell<T extends Body> {
     /**
      * Fold a body's position into this cell's mass and center of mass.
      */
-    public accumulate(x: number, y: number): void {
-        const m = this.mass + 1;
-        this.comX += (x - this.comX) / m;
-        this.comY += (y - this.comY) / m;
+    public accumulate(x: number, y: number, mass: number = 1): void {
+        const m = this.mass + mass;
+        if (m <= 0) return;
+        this.comX += ((x - this.comX) * mass) / m;
+        this.comY += ((y - this.comY) * mass) / m;
         this.mass = m;
     }
 }
@@ -169,10 +172,11 @@ export class QuadTree<T extends Body> {
         }
 
         this._size++;
+        const mass = body.mass ?? 1;
         let cell = this.root;
 
         while (true) {
-            cell.accumulate(x, y);
+            cell.accumulate(x, y, mass);
 
             if (!cell.isLeaf) {
                 cell = cell.child(cell.quadrant(x, y));
@@ -199,7 +203,7 @@ export class QuadTree<T extends Body> {
             cell.children = [undefined, undefined, undefined, undefined];
             for (const other of displaced) {
                 const child = cell.child(cell.quadrant(other.r.x, other.r.y));
-                child.accumulate(other.r.x, other.r.y);
+                child.accumulate(other.r.x, other.r.y, other.mass ?? 1);
                 child.bodies.push(other);
             }
 

@@ -7,19 +7,16 @@ import { MetricsPanel, type MetricRecords } from './MetricsPanel';
 import type { MetricSettings } from './metricSchedule';
 import {
     layoutSpecs,
-    displaySpecs,
     defaultLayoutParams,
-    defaultDisplayParams,
     type LayoutParams,
     type DisplayParams,
     type Algorithm,
     type SpectralKind,
     type TargetingKind,
+    type LevelLayoutChoice,
+    type LevelCoarseningChoice,
 } from '../params';
 import type { MonteCarloMove } from 'Graph';
-import { rendererOptions } from '../Rendering/createView';
-import type { RendererKind } from '../Rendering/GraphView';
-import type { Transport } from '../Simulation/protocol';
 import { NodeColoringSection, type ScoreLegend } from './NodeColoringSection';
 
 const Panel = styled.aside`
@@ -81,6 +78,10 @@ const Footer = styled.footer`
     }
 `;
 
+const SubTabs = styled.div`
+    margin: 14px 0 2px;
+`;
+
 const FieldLabel = styled.label`
     display: block;
     font-size: 12.5px;
@@ -114,11 +115,31 @@ const algorithmOptions: { value: Algorithm; label: string; cost: string; hint: s
         hint: 'Eades (1984): logarithmic springs on edges, repulsion only between non-adjacent nodes, no momentum or cooling.',
     },
     {
+        value: 'multilevel',
+        label: 'Multilevel (Yifan Hu)',
+        cost: '≈ O(n log n)',
+        hint: 'Coarsens the graph until it is tiny, lays that out, then refines level by level back to the full graph, each level seeded by the one above. Untangles large graphs that a single layout settles badly. The HUD shows which level is running.',
+    },
+    {
         value: 'spectral',
         label: 'Spectral',
         cost: 'O(E) per CG step',
         hint: 'Not force directed: coordinates are eigenvectors of the graph Laplacian, refined by one inverse iteration per step. Kick it to watch it relax back.',
     },
+];
+
+const levelLayoutOptions: { value: LevelLayoutChoice; label: string }[] = [
+    { value: 'auto', label: 'Auto (exact FR when small, Barnes–Hut when large)' },
+    { value: 'fr', label: 'Fruchterman–Reingold (exact)' },
+    { value: 'bh', label: 'Barnes–Hut' },
+    { value: 'spring', label: 'Spring embedder' },
+];
+
+const levelCoarseningOptions: { value: LevelCoarseningChoice; label: string }[] = [
+    { value: 'auto', label: 'Auto (by degree profile, per level)' },
+    { value: 'matching', label: 'Heavy-edge matching' },
+    { value: 'fold', label: 'Leaf & chain folding' },
+    { value: 'louvain', label: 'Louvain communities' },
 ];
 
 const spectralOptions: { value: SpectralKind; label: string; hint: string }[] = [
@@ -130,24 +151,6 @@ const targetingOptions: { value: TargetingKind; label: string; hint: string }[] 
     { value: 'squeeze', label: 'Squeeze (free)', hint: 'Nodes whose forces cancel out. Costs nothing extra.' },
     { value: 'crossings', label: 'Edge crossings', hint: 'Settled nodes with many crossings. O(E²) per trial.' },
     { value: 'random', label: 'Random (baseline)', hint: 'Any node, uniformly. For comparison.' },
-];
-
-const transportOptions: { value: Transport; label: string; hint: string }[] = [
-    {
-        value: 'shared',
-        label: 'Worker · shared memory',
-        hint: 'Layout and metrics run in a worker; positions are shared through a SharedArrayBuffer, so the UI reads them without any messages.',
-    },
-    {
-        value: 'message',
-        label: 'Worker · postMessage',
-        hint: 'Layout and metrics run in a worker; positions are copied into messages.',
-    },
-    {
-        value: 'main',
-        label: 'Main thread',
-        hint: 'Layout and metrics share the UI thread with rendering, in short time slices.',
-    },
 ];
 
 const moveOptions: { value: MonteCarloMove; label: string }[] = [
@@ -167,17 +170,17 @@ interface Props {
     onMetricSettingsChange: (patch: Partial<MetricSettings>) => void;
     onComputeMetric: (id?: string) => void;
     scoreLegend: ScoreLegend | null;
-    transport: Transport;
-    /** Whether the page is cross-origin isolated, which shared memory needs */
-    sharedAvailable: boolean;
-    onTransportChange: (transport: Transport) => void;
+    /** Whether the visible graph has compound nodes (to explain the group-aware toggle) */
+    hasGroups: boolean;
 }
 
-type Tab = 'parameters' | 'metrics';
+type Tab = 'layout' | 'forces' | 'color' | 'metrics';
 
-const tabs: { value: Tab; label: string }[] = [
-    { value: 'parameters', label: 'Parameters' },
-    { value: 'metrics', label: 'Metrics' },
+const tabs: { value: Tab; label: string; blurb: string }[] = [
+    { value: 'layout', label: 'Layout', blurb: 'The algorithm, and its own settings.' },
+    { value: 'forces', label: 'Forces', blurb: 'Strength, cooling, and when a run stops.' },
+    { value: 'color', label: 'Color', blurb: 'What node color shows.' },
+    { value: 'metrics', label: 'Metrics', blurb: 'Measure the quality of the current layout.' },
 ];
 
 function ControlPanelImpl({
@@ -191,15 +194,14 @@ function ControlPanelImpl({
     onMetricSettingsChange,
     onComputeMetric,
     scoreLegend,
-    transport,
-    sharedAvailable,
-    onTransportChange,
+    hasGroups,
 }: Props) {
-    const [tab, setTab] = useState<Tab>('parameters');
+    const [tab, setTab] = useState<Tab>('layout');
+    const [metricsPart, setMetricsPart] = useState<'summary' | 'metrics'>('summary');
     const algorithm = algorithmOptions.find((o) => o.value === layout.algorithm)!;
-    const renderer = rendererOptions.find((o) => o.value === display.renderer)!;
     const spectral = layout.algorithm === 'spectral';
-    const frFamily = layout.algorithm === 'bh' || layout.algorithm === 'fr' || layout.algorithm === 'mc';
+    const frFamily =
+        layout.algorithm === 'bh' || layout.algorithm === 'fr' || layout.algorithm === 'mc' || layout.algorithm === 'multilevel';
 
     // Renders a slider for a numeric layout parameter
     const layoutSlider = (key: keyof typeof layoutSpecs, disabled?: boolean) => (
@@ -212,208 +214,215 @@ function ControlPanelImpl({
         />
     );
 
-    const displaySlider = (key: keyof typeof displaySpecs) => (
-        <Slider
-            spec={displaySpecs[key]}
-            value={display[key]}
-            defaultValue={defaultDisplayParams[key]}
-            onChange={(v) => onDisplayChange({ [key]: v })}
-        />
-    );
-
     return (
         <Panel aria-label="Controls">
             <Header>
                 <Segmented
                     options={tabs.map((t) => ({
-                        ...t,
-                        label: t.value === 'metrics' && metricSettings.live ? `${t.label} ●` : t.label,
+                        value: t.value,
+                        label: t.label,
                     }))}
                     value={tab}
                     onChange={setTab}
                 />
                 <p>
-                    {tab === 'parameters'
-                        ? 'Changes apply live. Double-click a slider to reset it.'
-                        : 'Measure the quality of the current layout.'}
+                    {tabs.find((t) => t.value === tab)!.blurb}
+                    {tab === 'metrics' ? (metricSettings.live ? ' Live updates are on.' : ' Live updates are off.') : ''}
+                    {tab === 'layout' || tab === 'forces' ? ' Double-click a slider to reset it.' : ''}
                 </p>
             </Header>
 
-            {tab === 'metrics' ? (
+            {tab === 'metrics' && (
                 <Scroll>
+                    <SubTabs>
+                        <Segmented
+                            options={[
+                                { value: 'summary', label: 'Summary' },
+                                { value: 'metrics', label: 'Each metric' },
+                            ]}
+                            value={metricsPart}
+                            onChange={setMetricsPart}
+                        />
+                    </SubTabs>
                     <MetricsPanel
                         settings={metricSettings}
                         records={metricRecords}
                         onSettingsChange={onMetricSettingsChange}
                         onCompute={onComputeMetric}
+                        part={metricsPart}
                     />
                 </Scroll>
-            ) : (
+            )}
+            {tab === 'color' && (
+                <Scroll>
+                    <NodeColoringSection display={display} legend={scoreLegend} onDisplayChange={onDisplayChange} />
+                </Scroll>
+            )}
+            {(tab === 'layout' || tab === 'forces') && (
                 <>
                     <Scroll>
-                        <Section title="Algorithm" aside={algorithm.cost}>
-                            <Select
-                                id="algorithm"
-                                aria-label="Algorithm"
-                                value={layout.algorithm}
-                                onChange={(e) => onLayoutChange({ algorithm: e.target.value as Algorithm })}
-                            >
-                                {algorithmOptions.map((o) => (
-                                    <option key={o.value} value={o.value}>
-                                        {o.label}
-                                    </option>
-                                ))}
-                            </Select>
-                            <Hint>{algorithm.hint}</Hint>
-                            {(layout.algorithm === 'bh' || layout.algorithm === 'mc') && layoutSlider('theta')}
-                            {layout.algorithm === 'spring' && (
-                                <>
-                                    {layoutSlider('springAttraction')}
-                                    {layoutSlider('springStep')}
-                                </>
-                            )}
-                            {spectral && (
-                                <>
-                                    <Segmented
-                                        options={spectralOptions}
-                                        value={layout.spectralKind}
-                                        onChange={(spectralKind) => onLayoutChange({ spectralKind })}
+                        {tab === 'layout' && (
+                            <>
+                                <Section title="Algorithm" aside={algorithm.cost}>
+                                    <Select
+                                        id="algorithm"
+                                        aria-label="Algorithm"
+                                        value={layout.algorithm}
+                                        onChange={(e) => onLayoutChange({ algorithm: e.target.value as Algorithm })}
+                                    >
+                                        {algorithmOptions.map((o) => (
+                                            <option key={o.value} value={o.value}>
+                                                {o.label}
+                                            </option>
+                                        ))}
+                                    </Select>
+                                    <Hint>{algorithm.hint}</Hint>
+                                    {(layout.algorithm === 'bh' || layout.algorithm === 'mc') && layoutSlider('theta')}
+                                    {layout.algorithm === 'spring' && (
+                                        <>
+                                            {layoutSlider('springAttraction')}
+                                            {layoutSlider('springStep')}
+                                        </>
+                                    )}
+                                    {layout.algorithm === 'multilevel' && (
+                                        <>
+                                            <FieldLabel htmlFor="ml-layout">Layout at each level</FieldLabel>
+                                            <Select
+                                                id="ml-layout"
+                                                value={layout.mlLayout}
+                                                onChange={(e) => onLayoutChange({ mlLayout: e.target.value as LevelLayoutChoice })}
+                                            >
+                                                {levelLayoutOptions.map((o) => (
+                                                    <option key={o.value} value={o.value}>
+                                                        {o.label}
+                                                    </option>
+                                                ))}
+                                            </Select>
+                                            <FieldLabel htmlFor="ml-coarsening">Coarsening</FieldLabel>
+                                            <Select
+                                                id="ml-coarsening"
+                                                value={layout.mlCoarsening}
+                                                onChange={(e) =>
+                                                    onLayoutChange({ mlCoarsening: e.target.value as LevelCoarseningChoice })
+                                                }
+                                            >
+                                                {levelCoarseningOptions.map((o) => (
+                                                    <option key={o.value} value={o.value}>
+                                                        {o.label}
+                                                    </option>
+                                                ))}
+                                            </Select>
+                                            {layoutSlider('mlCoarsestSize')}
+                                            {layoutSlider('theta', layout.mlLayout === 'fr' || layout.mlLayout === 'spring')}
+                                            <Hint>
+                                                Auto picks per level from a one-pass degree profile: folding where leaves
+                                                and chains abound, Louvain around big hubs, matching otherwise; exact
+                                                forces up to 400 nodes. Changing these restarts the run. Coarse levels
+                                                converge loosely; the final level uses the Forces tab’s convergence
+                                                settings.
+                                            </Hint>
+                                        </>
+                                    )}
+                                    {spectral && (
+                                        <>
+                                            <Segmented
+                                                options={spectralOptions}
+                                                value={layout.spectralKind}
+                                                onChange={(spectralKind) => onLayoutChange({ spectralKind })}
+                                            />
+                                            <div style={{ height: 12 }} />
+                                            {layoutSlider('spectralTolerance')}
+                                        </>
+                                    )}
+                                </Section>
+
+                                {layout.algorithm === 'mc' && (
+                                    <Section title="Monte Carlo search">
+                                        <Hint>
+                                            Optimizes the overall quality, with the weights and metrics set in the Metrics
+                                            tab.
+                                        </Hint>
+                                        <FieldLabel htmlFor="mc-targeting">Choose regions by</FieldLabel>
+                                        <Select
+                                            id="mc-targeting"
+                                            value={layout.mcTargeting}
+                                            title={targetingOptions.find((o) => o.value === layout.mcTargeting)?.hint}
+                                            onChange={(e) => onLayoutChange({ mcTargeting: e.target.value as TargetingKind })}
+                                        >
+                                            {targetingOptions.map((o) => (
+                                                <option key={o.value} value={o.value}>
+                                                    {o.label}
+                                                </option>
+                                            ))}
+                                        </Select>
+                                        <FieldLabel htmlFor="mc-move">Move</FieldLabel>
+                                        <Select
+                                            id="mc-move"
+                                            value={layout.mcMove}
+                                            onChange={(e) => onLayoutChange({ mcMove: e.target.value as MonteCarloMove })}
+                                        >
+                                            {moveOptions.map((o) => (
+                                                <option key={o.value} value={o.value}>
+                                                    {o.label}
+                                                </option>
+                                            ))}
+                                        </Select>
+                                        {layoutSlider('mcRegionHops')}
+                                        {layoutSlider('mcKickSize')}
+                                        {layoutSlider('mcTemperature')}
+                                        {layoutSlider('mcAttempts')}
+                                        {layoutSlider('mcPatience')}
+                                        {layoutSlider('mcTrialIterations')}
+                                    </Section>
+                                )}
+
+                            </>
+                        )}
+
+                        {tab === 'forces' && (
+                            <>
+                                <Section title="Forces" aside={spectral ? 'scale only' : undefined}>
+                                    <Toggle
+                                        label="Size forces by group"
+                                        hint={
+                                            'A compound node repels like the nodes it holds, and a stand-in edge pulls like the edges it replaces, so groups get room in proportion to their size.' +
+                                            (spectral ? ' Spectral layouts weight the Laplacian and node masses the same way.' : '') +
+                                            (hasGroups ? '' : ' Only matters once something is grouped.')
+                                        }
+                                        checked={layout.compoundAware}
+                                        onChange={(compoundAware) => onLayoutChange({ compoundAware })}
                                     />
-                                    <div style={{ height: 12 }} />
-                                    {layoutSlider('spectralTolerance')}
-                                </>
-                            )}
-                        </Section>
+                                    {!spectral && layoutSlider('C')}
+                                    {layoutSlider('spacing')}
+                                    {!spectral && layoutSlider('minDist')}
+                                    {spectral && <Hint>Spectral layouts are scaled so the mean edge length is the spacing.</Hint>}
+                                </Section>
 
-                        {layout.algorithm === 'mc' && (
-                            <Section title="Monte Carlo search">
-                                <Hint>
-                                    Optimizes the overall quality, with the weights and metrics set in the Metrics
-                                    tab.
-                                </Hint>
-                                <FieldLabel htmlFor="mc-targeting">Choose regions by</FieldLabel>
-                                <Select
-                                    id="mc-targeting"
-                                    value={layout.mcTargeting}
-                                    title={targetingOptions.find((o) => o.value === layout.mcTargeting)?.hint}
-                                    onChange={(e) => onLayoutChange({ mcTargeting: e.target.value as TargetingKind })}
-                                >
-                                    {targetingOptions.map((o) => (
-                                        <option key={o.value} value={o.value}>
-                                            {o.label}
-                                        </option>
-                                    ))}
-                                </Select>
-                                <FieldLabel htmlFor="mc-move">Move</FieldLabel>
-                                <Select
-                                    id="mc-move"
-                                    value={layout.mcMove}
-                                    onChange={(e) => onLayoutChange({ mcMove: e.target.value as MonteCarloMove })}
-                                >
-                                    {moveOptions.map((o) => (
-                                        <option key={o.value} value={o.value}>
-                                            {o.label}
-                                        </option>
-                                    ))}
-                                </Select>
-                                {layoutSlider('mcRegionHops')}
-                                {layoutSlider('mcKickSize')}
-                                {layoutSlider('mcTemperature')}
-                                {layoutSlider('mcAttempts')}
-                                {layoutSlider('mcPatience')}
-                                {layoutSlider('mcTrialIterations')}
-                            </Section>
+                                {frFamily && (
+                                    <Section title="Cooling">
+                                        {layoutSlider('initStepSize')}
+                                        {layoutSlider('coolingFactor')}
+                                        {layoutSlider('heatingPatience')}
+                                    </Section>
+                                )}
+
+                                <Section title="Convergence">
+                                    <Hint>
+                                        {layout.algorithm === 'mc'
+                                            ? 'These decide when each settle (and the first one) is done. Max iterations caps the first settle.'
+                                            : 'Used by Run (until converged) and Solve. Continuous runs keep going regardless.'}
+                                    </Hint>
+                                    {!spectral && (
+                                        <>
+                                            {layoutSlider('staleThreshold')}
+                                            {layoutSlider('stalePatience')}
+                                            {layoutSlider('minIterations')}
+                                        </>
+                                    )}
+                                    {layoutSlider('maxIterations')}
+                                </Section>
+                            </>
                         )}
-
-                        <Section title="Forces" aside={spectral ? 'scale only' : undefined}>
-                            {!spectral && layoutSlider('C')}
-                            {layoutSlider('spacing')}
-                            {!spectral && layoutSlider('minDist')}
-                            {spectral && <Hint>Spectral layouts are scaled so the mean edge length is the spacing.</Hint>}
-                        </Section>
-
-                        {frFamily && (
-                            <Section title="Cooling">
-                                {layoutSlider('initStepSize')}
-                                {layoutSlider('coolingFactor')}
-                                {layoutSlider('heatingPatience')}
-                            </Section>
-                        )}
-
-                        <Section title="Convergence">
-                            <Hint>
-                                {layout.algorithm === 'mc'
-                                    ? 'These decide when each settle (and the first one) is done. Max iterations caps the first settle.'
-                                    : 'Used by Run (until converged) and Solve. Continuous runs keep going regardless.'}
-                            </Hint>
-                            {!spectral && (
-                                <>
-                                    {layoutSlider('staleThreshold')}
-                                    {layoutSlider('stalePatience')}
-                                    {layoutSlider('minIterations')}
-                                </>
-                            )}
-                            {layoutSlider('maxIterations')}
-                        </Section>
-
-                        <Section title="Simulation">
-                            <FieldLabel htmlFor="transport">Run on</FieldLabel>
-                            <Select
-                                id="transport"
-                                value={transport}
-                                onChange={(e) => onTransportChange(e.target.value as Transport)}
-                            >
-                                {transportOptions.map((o) => (
-                                    <option key={o.value} value={o.value} disabled={o.value === 'shared' && !sharedAvailable}>
-                                        {o.label}
-                                        {o.value === 'shared' && !sharedAvailable ? ' (needs cross-origin isolation)' : ''}
-                                    </option>
-                                ))}
-                            </Select>
-                            <Hint>
-                                {transportOptions.find((o) => o.value === transport)?.hint} Switching restarts the
-                                layout from the current positions.
-                            </Hint>
-                            {layoutSlider('stepsPerFrame')}
-                            {layoutSlider('kickStrength')}
-                            <Toggle
-                                label="Restart after kick"
-                                hint="Kicking a paused or converged graph starts a run until it converges again"
-                                checked={layout.restartOnKick}
-                                onChange={(restartOnKick) => onLayoutChange({ restartOnKick })}
-                            />
-                        </Section>
-
-                        <NodeColoringSection display={display} legend={scoreLegend} onDisplayChange={onDisplayChange} />
-
-                        <Section title="Display" defaultOpen={false} aside={renderer.label.split(' (')[0]}>
-                            <FieldLabel htmlFor="renderer">Renderer</FieldLabel>
-                            <Select
-                                id="renderer"
-                                value={display.renderer}
-                                onChange={(e) => onDisplayChange({ renderer: e.target.value as RendererKind })}
-                            >
-                                {rendererOptions.map((o) => (
-                                    <option key={o.value} value={o.value}>
-                                        {o.label}
-                                    </option>
-                                ))}
-                            </Select>
-                            <Hint>{renderer.hint} Compare them in the performance panel (render time per frame).</Hint>
-                            {displaySlider('nodeSize')}
-                            {displaySlider('edgeOpacity')}
-                            <Toggle
-                                label="Show labels"
-                                checked={display.showLabels}
-                                onChange={(showLabels) => onDisplayChange({ showLabels })}
-                            />
-                            <Toggle
-                                label="Follow layout"
-                                hint="Keep the whole graph in view while the layout runs"
-                                checked={display.autoFit}
-                                onChange={(autoFit) => onDisplayChange({ autoFit })}
-                            />
-                        </Section>
                     </Scroll>
 
                     <Footer>

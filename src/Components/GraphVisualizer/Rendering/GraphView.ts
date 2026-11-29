@@ -34,6 +34,9 @@ export interface ViewGraph {
     readonly nodes?: readonly ViewNode[];
 }
 
+/** What a right-click landed on */
+export type ContextTarget = { kind: 'node'; index: number } | { kind: 'edge'; index: number } | { kind: 'stage' };
+
 /** What the renderer reports back */
 export interface ViewEvents {
     onDragStart(index: number): void;
@@ -47,6 +50,8 @@ export interface ViewEvents {
      * shift-click (toggle) or shift-drag (box) on the stage
      */
     onPickChange(nodes: readonly number[], edges: readonly number[]): void;
+    /** A right-click, at (clientX, clientY); the browser's own menu is suppressed */
+    onContextMenu(target: ContextTarget, clientX: number, clientY: number): void;
     onResize(): void;
 }
 
@@ -80,8 +85,13 @@ export interface GraphView {
     /** Where node i is drawn, e.g. to read back a dragged node */
     nodePosition(index: number): { x: number; y: number } | null;
 
-    /** Sizes, labels, edge opacity, and degree or single coloring */
+    /** Labels, edge opacity, and degree or single coloring */
     setDisplay(display: DisplayParams): void;
+    /**
+     * Diameter of a plain node in graph units (sizes scale with zoom). Compound
+     * nodes are drawn bigger by `groupScale(leafCount, compoundAware)`.
+     */
+    setNodeSize(size: number, compoundAware: boolean): void;
     /**
      * Per-node heat in [0, 1] (NaN where undefined) for dynamic colorings,
      * or null to go back to the display's static coloring
@@ -89,6 +99,14 @@ export interface GraphView {
     setHeat(heat: Float64Array | null): void;
     /** Outline these nodes (the region a Monte Carlo trial is perturbing) */
     setRegion(indices: readonly number[]): void;
+    /**
+     * Draw a multilevel layout's coarse level over the graph, the way groups
+     * are drawn: `groupOf[i]` is node i's coarse node. Each coarse node is
+     * drawn by its lowest-indexed member as a compound node; the rest are
+     * hidden, and edges between coarse nodes become stand-ins. Null goes back
+     * to the graph as it is. `setGraph` clears it.
+     */
+    setLevelGroups(groupOf: Int32Array | null): void;
     /** Replace the picked nodes and edges (e.g. clear them after grouping); doesn't report back */
     setPicked(nodes: readonly number[], edges: readonly number[]): void;
 

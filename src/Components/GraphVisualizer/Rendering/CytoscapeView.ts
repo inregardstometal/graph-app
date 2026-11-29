@@ -2,7 +2,9 @@ import cytoscape from 'cytoscape';
 import { buildStylesheet } from '../Styling/graphStyle';
 import type { DisplayParams } from '../params';
 import type { GraphView, RendererKind, ScreenRect, ViewEvents, ViewGraph } from './GraphView';
-import { groupRadiusScale } from './picking';
+import { ALWAYS_LABEL_GROUPS } from './picking';
+import { groupScale } from './nodeSizing';
+import { levelOverlay } from './levelOverlay';
 
 /**
  * Cytoscape.js renderer: canvas 2D, or its experimental WebGL mode (nodes are
@@ -17,7 +19,13 @@ export class CytoscapeView implements GraphView {
     private degreeRange: [number, number] = [0, 0];
     private display: DisplayParams;
     private grabbed = new Set<number>();
+    /** Diameter of a plain node, in graph units */
+    private nodeDiameter: number;
+    private compoundAware = true;
     private edges: cytoscape.EdgeSingular[] = [];
+    /** The graph as given, for drawing coarse levels over it */
+    private view: Pick<ViewGraph, 'ids' | 'edges' | 'nodes'> = { ids: [], edges: [] };
+    private labelGroups = false;
     private edgeIndexById = new Map<string, number>();
     private focused: cytoscape.NodeSingular | null = null;
     /** Nodes inside a selection box, reported once the box closes */
@@ -31,6 +39,7 @@ export class CytoscapeView implements GraphView {
     ) {
         this.kind = webgl ? 'cytoscape-webgl' : 'cytoscape';
         this.display = display;
+        this.nodeDiameter = display.nodeSize;
         this.cy = cytoscape({
             container,
             layout: { name: 'preset' },
@@ -86,6 +95,24 @@ export class CytoscapeView implements GraphView {
         cy.on('tap', (e) => {
             if (e.target === cy && !(e.originalEvent as MouseEvent | undefined)?.shiftKey) this.focus(null);
         });
+        // Right-click menus
+        const at = (e: cytoscape.EventObject) => {
+            const original = e.originalEvent as MouseEvent | undefined;
+            return [original?.clientX ?? 0, original?.clientY ?? 0] as const;
+        };
+        cy.on('cxttap', 'node', (e) => {
+            const i = this.indexOf(e.target);
+            if (i !== undefined) events.onContextMenu({ kind: 'node', index: i }, ...at(e));
+        });
+        cy.on('cxttap', 'edge', (e) => {
+            const i = this.edgeIndexById.get((e.target.id() as string).slice(2));
+            if (i !== undefined) events.onContextMenu({ kind: 'edge', index: i }, ...at(e));
+        });
+        cy.on('cxttap', (e) => {
+            if (e.target === cy) events.onContextMenu({ kind: 'stage' }, ...at(e));
+        });
+        cy.container()?.addEventListener('contextmenu', (e) => e.preventDefault());
+
         cy.on('box', 'node', (e) => {
             const i = this.indexOf(e.target);
             if (i === undefined) return;
@@ -145,6 +172,7 @@ export class CytoscapeView implements GraphView {
         const { cy } = this;
         const { degrees } = graph;
         this.degreeRange = degrees.length ? [Math.min(...degrees), Math.max(...degrees)] : [0, 0];
+        const labelGroups = (graph.nodes?.filter((n) => n.kind === 'group').length ?? 0) <= ALWAYS_LABEL_GROUPS;
         cy.batch(() => {
             cy.elements().remove();
             cy.add([
@@ -158,10 +186,11 @@ export class CytoscapeView implements GraphView {
                             degree: degrees[i],
                             score: 0,
                             kind: meta?.kind ?? 'node',
+                            label: meta?.label ?? id,
                             leafCount,
-                            // Groups are always labelled with how many nodes they hold
-                            groupLabel: `${meta?.label ?? id} · ${leafCount}`,
-                            sizeScale: groupRadiusScale(leafCount),
+                            // A handful of groups are always labelled with how many nodes they hold
+                            groupLabel: labelGroups || this.display.showLabels ? `${meta?.label ?? id} · ${leafCount}` : '',
+                            sizeScale: groupScale(leafCount, this.compoundAware),
                         },
                         position: { x: graph.positions[2 * i], y: graph.positions[2 * i + 1] },
                     };
@@ -179,14 +208,60 @@ export class CytoscapeView implements GraphView {
                 })),
             ]);
         });
-        cy.style(buildStylesheet(this.display, this.degreeRange));
+        cy.style(this.stylesheet());
         this.nodes = graph.ids.map((id) => cy.getElementById(id));
         this.indexById = new Map(graph.ids.map((id, i) => [id, i]));
         this.edges = graph.edges.map((e) => cy.getElementById(`e:${e.id}`));
+        this.view = graph;
+        this.labelGroups = labelGroups;
         this.edgeIndexById = new Map(graph.edges.map((e, i) => [e.id, i]));
         this.grabbed.clear();
         this.focused = null;
         this.boxed = [];
+    }
+
+    setLevelGroups(groupOf: Int32Array | null): void {
+        const { cy, nodes, edges, view } = this;
+        const overlay = groupOf && groupOf.length === view.ids.length ? levelOverlay(view, groupOf) : null;
+        const labelLevel = overlay !== null && (overlay.groupCount <= ALWAYS_LABEL_GROUPS || this.display.showLabels);
+        cy.batch(() => {
+            cy.remove('edge.level-stand-in');
+            nodes.forEach((node, i) => {
+                const meta = view.nodes?.[i];
+                const levelLeaves = overlay ? overlay.leafCount[i] : 0;
+                const leafCount = levelLeaves > 0 ? levelLeaves : (meta?.leafCount ?? 1);
+                node.data({
+                    kind: levelLeaves > 0 ? 'group' : (meta?.kind ?? 'node'),
+                    leafCount,
+                    sizeScale: groupScale(leafCount, this.compoundAware),
+                    groupLabel:
+                        levelLeaves > 0
+                            ? labelLevel
+                                ? `${levelLeaves}`
+                                : ''
+                            : this.labelGroups || this.display.showLabels
+                              ? `${meta?.label ?? view.ids[i]} · ${leafCount}`
+                              : '',
+                });
+                node.toggleClass('level-hidden', overlay !== null && overlay.nodeHidden[i] === 1);
+            });
+            edges.forEach((edge, e) => edge.toggleClass('level-hidden', overlay !== null && overlay.edgeHidden[e] === 1));
+            if (overlay) {
+                cy.add(
+                    overlay.standIns.map(({ source, target, weight }, k) => ({
+                        group: 'edges' as const,
+                        classes: 'level-stand-in',
+                        data: {
+                            id: `lvl:${k}`,
+                            source: view.ids[source],
+                            target: view.ids[target],
+                            synthetic: true,
+                            weightScale: 1 + Math.log2(weight),
+                        },
+                    }))
+                );
+            }
+        });
     }
 
     setPositions(xy: Float64Array): void {
@@ -205,7 +280,26 @@ export class CytoscapeView implements GraphView {
 
     setDisplay(display: DisplayParams): void {
         this.display = display;
-        this.cy.style(buildStylesheet(display, this.degreeRange));
+        this.cy.style(this.stylesheet());
+    }
+
+    private stylesheet() {
+        return buildStylesheet({ ...this.display, nodeSize: this.nodeDiameter }, this.degreeRange);
+    }
+
+    setNodeSize(size: number, compoundAware: boolean): void {
+        if (size === this.nodeDiameter && compoundAware === this.compoundAware) return;
+        const rescaleGroups = compoundAware !== this.compoundAware;
+        this.nodeDiameter = size;
+        this.compoundAware = compoundAware;
+        if (rescaleGroups) {
+            this.cy.batch(() => {
+                for (const node of this.nodes) {
+                    node.data('sizeScale', groupScale(node.data('leafCount') as number, compoundAware));
+                }
+            });
+        }
+        this.cy.style(this.stylesheet());
     }
 
     setHeat(heat: Float64Array | null): void {

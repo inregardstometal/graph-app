@@ -1,4 +1,4 @@
-import type { CoarseningLevel, CoarseNodeKind, HierarchySpec, MetricResult, MultilevelOptions } from 'Graph';
+import type { CoarseningLevel, CoarseNodeKind, HierarchySpec, MetricResult, MultilevelOptions, StabilityReport } from 'Graph';
 import type { LayoutParams } from '../params';
 import type { MetricSettings } from '../Panel/metricSchedule';
 import type { NodeColoring, NodeScores, PriorityCost } from '../Styling/nodeColoring';
@@ -21,7 +21,7 @@ export type Transport =
 export type RunMode = 'running' | 'continuous' | 'solving';
 export type SimMode = 'idle' | RunMode;
 /** What the HUD shows: the mode, or why the last run stopped */
-export type SimStatus = SimMode | 'converged' | 'limit';
+export type SimStatus = SimMode | 'converged' | 'limit' | 'diverged';
 
 /** A graph by node index: nodes are 0..ids.length-1 in this order everywhere */
 export interface GraphSpec {
@@ -114,6 +114,8 @@ export type SimCommand =
     | { type: 'group'; nodes: readonly string[]; edges: readonly string[]; label?: string }
     /** Dissolve visible groups one level */
     | { type: 'ungroup'; ids: readonly string[] }
+    /** Dissolve visible groups and every group inside them */
+    | { type: 'expand'; ids: readonly string[] }
     /** Back to the ground-truth topology */
     | { type: 'flatten' }
     /** Run a registered coarsening algorithm, possibly over several levels */
@@ -137,6 +139,8 @@ export interface SimSnapshot {
     /** Nodes a Monte Carlo trial is perturbing, and a key that changes with each trial */
     region: readonly number[];
     regionKey: string;
+    /** How well-behaved the run's dynamics are, from every iteration */
+    stability: StabilityReport;
 }
 
 /**
@@ -192,6 +196,16 @@ export type SimEvent =
           version?: number;
           /** Version of the last discontinuity (kick, reset): draw it without gliding */
           snapVersion?: number;
+      }
+    | {
+          /**
+           * A multilevel layout moved to another level. While coarse, each
+           * visible node's coarse node (by index), to draw the level the way
+           * groups are drawn; null on the graph itself.
+           */
+          type: 'levelGroups';
+          structureVersion: number;
+          groupOf: Int32Array | null;
       }
     | { type: 'metrics'; records: MetricRecords }
     | { type: 'scores'; scores: NodeScores | null }

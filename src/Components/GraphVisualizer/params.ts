@@ -7,6 +7,14 @@ import {
     GraphGen,
     LaplacianLayout,
     MonteCarloLayout,
+    MultilevelLayout,
+    AutoCoarsening,
+    AutoLayoutSelector,
+    FixedCoarsening,
+    FixedLayoutSelector,
+    HeavyEdgeMatching,
+    LouvainCommunities,
+    StructuralFolding,
     SpectralLayout,
     SpringLayout,
     metricTargeting,
@@ -14,6 +22,7 @@ import {
     squeezeTargeting,
     type Graph,
     type IterativeLayout,
+    type LevelRole,
     type MonteCarloMove,
     type NodeTargeting,
 } from 'Graph';
@@ -21,13 +30,35 @@ import type { ParamSpec } from '../UI/controls';
 import type { NodeColoring, PriorityCost } from './Styling/nodeColoring';
 import type { RendererKind } from './Rendering/GraphView';
 
-export type Algorithm = 'bh' | 'fr' | 'mc' | 'spring' | 'spectral';
+export type Algorithm = 'bh' | 'fr' | 'mc' | 'spring' | 'spectral' | 'multilevel';
+
+/** Multilevel layout: how each level is laid out, and how each is coarsened */
+export type LevelLayoutChoice = 'auto' | 'fr' | 'bh' | 'spring';
+export type LevelCoarseningChoice = 'auto' | 'fold' | 'louvain' | 'matching';
 
 export type SpectralKind = 'koren' | 'hall';
 
 export type TargetingKind = 'squeeze' | 'crossings' | 'random';
 
-export type GraphType = 'weakSparse' | 'grid' | 'dandelion' | 'wagonWheel' | 'dense';
+export type GraphType =
+    | 'grid'
+    | 'torus'
+    | 'triangular'
+    | 'honeycomb'
+    | 'hypercube'
+    | 'sierpinski'
+    | 'randomTree'
+    | 'kAryTree'
+    | 'dandelion'
+    | 'wagonWheel'
+    | 'weakSparse'
+    | 'erdosRenyi'
+    | 'barabasiAlbert'
+    | 'wattsStrogatz'
+    | 'randomGeometric'
+    | 'stochasticBlock'
+    | 'ringOfCliques'
+    | 'dense';
 
 export interface LayoutParams {
     algorithm: Algorithm;
@@ -50,6 +81,11 @@ export interface LayoutParams {
     spectralKind: SpectralKind;
     spectralTolerance: number;
 
+    /** Yifan Hu's multilevel layout */
+    mlLayout: LevelLayoutChoice;
+    mlCoarsening: LevelCoarseningChoice;
+    mlCoarsestSize: number;
+
     C: number;
     spacing: number;
     minDist: number;
@@ -67,10 +103,16 @@ export interface LayoutParams {
     kickStrength: number;
     /** Start a run (until converged) when the graph is kicked while paused */
     restartOnKick: boolean;
+    /** Size groups' forces by what they hold (see BaseIterativeLayout.compoundAware) */
+    compoundAware: boolean;
 }
 
 export interface DisplayParams {
     renderer: RendererKind;
+    /** Size nodes from the layout's spacing (see Rendering/nodeSizing), scaled by sizeScale */
+    autoSize: boolean;
+    sizeScale: number;
+    /** Node diameter in graph units, when not auto-sized */
     nodeSize: number;
     edgeOpacity: number;
     showLabels: boolean;
@@ -85,7 +127,10 @@ const smart = (v: number) =>
     v === 0 ? '0' : Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 1 ? v.toFixed(2) : v.toPrecision(2);
 
 export const layoutSpecs: Record<
-    Exclude<keyof LayoutParams, 'algorithm' | 'restartOnKick' | 'mcTargeting' | 'mcMove' | 'spectralKind'>,
+    Exclude<
+        keyof LayoutParams,
+        'algorithm' | 'restartOnKick' | 'compoundAware' | 'mcTargeting' | 'mcMove' | 'spectralKind' | 'mlLayout' | 'mlCoarsening'
+    >,
     ParamSpec
 > = {
     mcAttempts: {
@@ -154,6 +199,15 @@ export const layoutSpecs: Record<
         log: true,
         hint: 'Fraction of the net force applied as movement each iteration. Eades used 0.1.',
         format: smart,
+    },
+    mlCoarsestSize: {
+        label: 'Coarsest size',
+        min: 2,
+        max: 200,
+        step: 1,
+        log: true,
+        hint: 'Coarsening stops once a level has this few nodes (or stops shrinking)',
+        format: (v) => v.toFixed(0),
     },
     spectralTolerance: {
         label: 'Tolerance',
@@ -272,16 +326,25 @@ export const layoutSpecs: Record<
 };
 
 export const displaySpecs: Record<
-    'nodeSize' | 'edgeOpacity',
+    'nodeSize' | 'sizeScale' | 'edgeOpacity',
     ParamSpec
 > = {
     nodeSize: {
         label: 'Node size',
         min: 3,
-        max: 40,
+        max: 80,
         step: 1,
-        hint: 'Rendered node diameter.',
-        format: (v) => `${v.toFixed(0)} px`,
+        log: true,
+        hint: 'Node diameter in layout units (nodes grow and shrink with zoom).',
+        format: (v) => v.toFixed(0),
+    },
+    sizeScale: {
+        label: 'Node size',
+        min: 0.25,
+        max: 4,
+        log: true,
+        hint: 'Multiplier on the automatic size: nodes fill a fixed share of the space between them, and stay readable when the whole graph is in view.',
+        format: (v) => `${v.toFixed(2)}×`,
     },
     edgeOpacity: {
         label: 'Edge opacity',
@@ -308,6 +371,9 @@ export const defaultLayoutParams: LayoutParams = {
     springStep: 0.1,
     spectralKind: 'koren',
     spectralTolerance: 1e-3,
+    mlLayout: 'auto',
+    mlCoarsening: 'auto',
+    mlCoarsestSize: 20,
     C: 1,
     spacing: 100,
     minDist: 2.5,
@@ -324,10 +390,13 @@ export const defaultLayoutParams: LayoutParams = {
     stepsPerFrame: 2,
     kickStrength: 5,
     restartOnKick: true,
+    compoundAware: true,
 };
 
 export const defaultDisplayParams: DisplayParams = {
     renderer: 'sigma',
+    autoSize: true,
+    sizeScale: 1,
     nodeSize: 14,
     edgeOpacity: 0.45,
     showLabels: false,
@@ -348,6 +417,12 @@ export const targetingOf: Record<TargetingKind, NodeTargeting> = {
 /** Push every applicable layout parameter onto a layout instance */
 export function applyLayoutParams(layout: IterativeLayout, p: LayoutParams): void {
     layout.spacing = p.spacing;
+    layout.compoundAware = p.compoundAware;
+    if (layout instanceof MultilevelLayout) {
+        layout.maxIterations = p.maxIterations;
+        layout.reconfigure(levelConfigurer(p));
+        return;
+    }
     layout.maxIterations = p.maxIterations;
     if (layout instanceof ForceDirectedLayout) {
         layout.minDist = p.minDist;
@@ -386,6 +461,7 @@ export function applyLayoutParams(layout: IterativeLayout, p: LayoutParams): voi
 
 /** Which algorithm a layout instance runs */
 export function algorithmOf(layout: IterativeLayout): Algorithm {
+    if (layout instanceof MultilevelLayout) return 'multilevel';
     if (layout instanceof MonteCarloLayout) return 'mc';
     if (layout instanceof BHLayout) return 'bh';
     if (layout instanceof FRLayout) return 'fr';
@@ -394,8 +470,49 @@ export function algorithmOf(layout: IterativeLayout): Algorithm {
 }
 
 /** Whether a layout instance already runs what the parameters ask for */
+/*
+    MULTILEVEL
+*/
+const coarseningSelectors: Record<LevelCoarseningChoice, () => AutoCoarsening | FixedCoarsening> = {
+    auto: () => new AutoCoarsening(),
+    fold: () => new FixedCoarsening(new StructuralFolding()),
+    louvain: () => new FixedCoarsening(new LouvainCommunities()),
+    matching: () => new FixedCoarsening(new HeavyEdgeMatching()),
+};
+
+const multilevelTag = (p: LayoutParams) => `${p.mlLayout}|${p.mlCoarsening}|${p.mlCoarsestSize}`;
+
+/** Intermediate levels only need to get close: their result is refined at the next level anyway */
+const REFINE_MAX_ITERATIONS = 400;
+const REFINE_MIN_ITERATIONS = 20;
+const REFINE_STALE_THRESHOLD = 0.05;
+
+/**
+ * Settings for each level's layout: coarse levels converge loosely and
+ * quickly (they only seed the next level); the graph itself gets the
+ * convergence settings as set
+ */
+function levelConfigurer(p: LayoutParams) {
+    return (layout: IterativeLayout, role: LevelRole) => {
+        const algorithm: Algorithm = layout instanceof BHLayout ? 'bh' : layout instanceof FRLayout ? 'fr' : 'spring';
+        if (role === 'finest') {
+            applyLayoutParams(layout, { ...p, algorithm });
+            return;
+        }
+        applyLayoutParams(layout, {
+            ...p,
+            algorithm,
+            minIterations: Math.min(p.minIterations, REFINE_MIN_ITERATIONS),
+            maxIterations: Math.min(p.maxIterations, REFINE_MAX_ITERATIONS),
+            staleThreshold: Math.max(p.staleThreshold, REFINE_STALE_THRESHOLD),
+        });
+    };
+}
+
 export function layoutMatches(layout: IterativeLayout, p: LayoutParams): boolean {
     if (algorithmOf(layout) !== p.algorithm) return false;
+    // A different multilevel strategy is a fresh multilevel run
+    if (layout instanceof MultilevelLayout) return layout.tag === multilevelTag(p);
     return p.algorithm !== 'spectral' || (layout instanceof DegreeNormalizedLayout) === (p.spectralKind === 'koren');
 }
 
@@ -410,6 +527,14 @@ export function createLayout(graph: Graph, p: LayoutParams): IterativeLayout {
                 return new SpringLayout(graph);
             case 'spectral':
                 return p.spectralKind === 'koren' ? new DegreeNormalizedLayout(graph) : new LaplacianLayout(graph);
+            case 'multilevel':
+                return new MultilevelLayout(graph, {
+                    coarsening: coarseningSelectors[p.mlCoarsening](),
+                    layout: p.mlLayout === 'auto' ? new AutoLayoutSelector() : new FixedLayoutSelector(p.mlLayout),
+                    coarsestSize: p.mlCoarsestSize,
+                    configure: levelConfigurer(p),
+                    tag: multilevelTag(p),
+                });
             case 'bh':
             default:
                 return new BHLayout(graph);
@@ -431,28 +556,218 @@ export function switchLayout(current: IterativeLayout, graph: Graph, p: LayoutPa
     return next;
 }
 
-export const graphTypes: { value: GraphType; label: string; maxNodes: number }[] = [
-    { value: 'weakSparse', label: 'Sparse random', maxNodes: 3000 },
-    { value: 'grid', label: 'Grid', maxNodes: 3000 },
-    { value: 'dandelion', label: 'Dandelion', maxNodes: 400 },
-    { value: 'wagonWheel', label: 'Wagon wheel', maxNodes: 400 },
-    { value: 'dense', label: 'Complete', maxNodes: 60 },
+export interface GraphTypeInfo {
+    value: GraphType;
+    label: string;
+    /** Heading it's listed under */
+    group: 'Lattices' | 'Trees and stars' | 'Random' | 'Communities' | 'Other';
+    maxNodes: number;
+    /** What it is, and what a good layout shows */
+    hint: string;
+    /** One shape parameter, beyond the node count */
+    param?: ParamSpec & { default: number };
+}
+
+const degreeParam = (fallback: number, max = 20): GraphTypeInfo['param'] => ({
+    label: 'Average degree',
+    min: 1,
+    max,
+    step: 0.5,
+    default: fallback,
+    hint: 'Edges per node on average',
+    format: (v) => v.toFixed(1),
+});
+
+export const graphTypes: GraphTypeInfo[] = [
+    {
+        value: 'grid',
+        label: 'Grid',
+        group: 'Lattices',
+        maxNodes: 3000,
+        hint: 'A square lattice (nodes rounded to a square). A good layout draws it flat and even.',
+    },
+    {
+        value: 'torus',
+        label: 'Torus',
+        group: 'Lattices',
+        maxNodes: 3000,
+        hint: 'A grid wrapped around both ways, so it has no border. It can’t lie flat: layouts fold it into a ring or a squashed doughnut.',
+    },
+    {
+        value: 'triangular',
+        label: 'Triangular lattice',
+        group: 'Lattices',
+        maxNodes: 3000,
+        hint: 'A grid with one diagonal per cell. Rigid, so it should come out as a clean sheet of triangles.',
+    },
+    {
+        value: 'honeycomb',
+        label: 'Honeycomb',
+        group: 'Lattices',
+        maxNodes: 3000,
+        hint: 'A hexagonal lattice (degree 3). Floppy, so layouts tend to crumple it.',
+    },
+    {
+        value: 'hypercube',
+        label: 'Hypercube',
+        group: 'Lattices',
+        maxNodes: 2048,
+        hint: 'Nodes rounded to a power of two, joined when their binary labels differ in one bit. High-dimensional: no flat drawing is faithful.',
+    },
+    {
+        value: 'sierpinski',
+        label: 'Sierpiński triangle',
+        group: 'Lattices',
+        maxNodes: 3300,
+        hint: 'A fractal: three copies of the level below sharing corners (nodes rounded to the nearest level). Self-similar, so multilevel layouts shine.',
+    },
+    {
+        value: 'randomTree',
+        label: 'Random tree',
+        group: 'Trees and stars',
+        maxNodes: 3000,
+        hint: 'Drawn uniformly from all trees on the nodes: long, stringy branches. A good layout has no crossings.',
+    },
+    {
+        value: 'kAryTree',
+        label: 'Balanced tree',
+        group: 'Trees and stars',
+        maxNodes: 3000,
+        hint: 'A complete tree filled level by level. It grows exponentially, so the leaves run out of room.',
+        param: { label: 'Branching', min: 2, max: 8, step: 1, default: 3, hint: 'Children per node', format: (v) => v.toFixed(0) },
+    },
+    { value: 'dandelion', label: 'Star', group: 'Trees and stars', maxNodes: 400, hint: 'One hub; every other node is a leaf.' },
+    { value: 'wagonWheel', label: 'Wheel', group: 'Trees and stars', maxNodes: 400, hint: 'A hub joined to every node of a closed rim.' },
+    {
+        value: 'weakSparse',
+        label: 'Sparse random',
+        group: 'Random',
+        maxNodes: 3000,
+        hint: 'Every node links to one random other: several components, each a tree with one cycle.',
+    },
+    {
+        value: 'erdosRenyi',
+        label: 'Erdős–Rényi',
+        group: 'Random',
+        maxNodes: 3000,
+        hint: 'Edges between uniformly random pairs. No structure at all, so expect a hairball. Stray components are joined to the main one.',
+        param: degreeParam(3),
+    },
+    {
+        value: 'barabasiAlbert',
+        label: 'Scale-free (Barabási–Albert)',
+        group: 'Random',
+        maxNodes: 3000,
+        hint: 'Preferential attachment: new nodes link to well-connected ones, so a few hubs collect most edges, as in citation or web graphs.',
+        param: {
+            label: 'Links per new node',
+            min: 1,
+            max: 8,
+            step: 1,
+            default: 2,
+            hint: 'Edges each new node brings (average degree is about twice this)',
+            format: (v) => v.toFixed(0),
+        },
+    },
+    {
+        value: 'wattsStrogatz',
+        label: 'Small world (Watts–Strogatz)',
+        group: 'Random',
+        maxNodes: 3000,
+        hint: 'A ring where each node links to its 6 nearest neighbours, each link moved at random with some probability. A little rewiring already makes all paths short, and layouts then struggle to keep the ring.',
+        param: {
+            label: 'Rewiring probability',
+            min: 0,
+            max: 1,
+            step: 0.01,
+            default: 0.05,
+            hint: 'Chance each ring link is moved to a random node',
+            format: (v) => v.toFixed(2),
+        },
+    },
+    {
+        value: 'randomGeometric',
+        label: 'Random geometric',
+        group: 'Random',
+        maxNodes: 3000,
+        hint: 'Points scattered in a square, joined when close. Spatial: a good layout recovers the square.',
+        param: degreeParam(6),
+    },
+    {
+        value: 'stochasticBlock',
+        label: 'Communities (planted partition)',
+        group: 'Communities',
+        maxNodes: 3000,
+        hint: 'Groups densely linked inside and sparsely between (about 6 neighbours inside, 0.3 outside). Nodes are named group:index, so you can check coarsening against them.',
+        param: { label: 'Communities', min: 2, max: 40, step: 1, default: 8, hint: 'Number of groups', format: (v) => v.toFixed(0) },
+    },
+    {
+        value: 'ringOfCliques',
+        label: 'Ring of cliques',
+        group: 'Communities',
+        maxNodes: 2000,
+        hint: 'Complete clusters, each joined to the next by one edge. Every clique should coarsen to a single node.',
+        param: { label: 'Clique size', min: 3, max: 30, step: 1, default: 6, hint: 'Nodes per clique', format: (v) => v.toFixed(0) },
+    },
+    { value: 'dense', label: 'Complete', group: 'Other', maxNodes: 120, hint: 'Every pair of nodes joined: the worst case for edge count.' },
 ];
 
-export function generateGraph(type: GraphType, nodes: number): Graph {
+const square = (nodes: number) => Math.max(1, Math.round(Math.sqrt(nodes)));
+
+/** Sierpiński level whose node count, 3(3^L + 1) / 2, is nearest `nodes` */
+const sierpinskiLevel = (nodes: number) => {
+    const size = (l: number) => (3 * (3 ** l + 1)) / 2;
+    let level = 0;
+    while (level < 7 && Math.abs(size(level + 1) - nodes) < Math.abs(size(level) - nodes)) level++;
+    return level;
+};
+
+/**
+ * Generate a graph of a type with about `nodes` nodes (lattices round to
+ * their natural sizes). `param` is the type's shape parameter (its default
+ * when omitted).
+ */
+export function generateGraph(type: GraphType, nodes: number, param?: number, seed?: number): Graph {
+    const info = graphTypes.find((t) => t.value === type);
+    const p = param ?? info?.param?.default ?? 0;
+    const options = { seed };
     switch (type) {
-        case 'weakSparse':
-            return GraphGen.weakSparse(nodes);
-        case 'dense':
-            return GraphGen.dense(nodes);
+        case 'torus':
+            return GraphGen.torus(square(nodes), square(nodes));
+        case 'triangular':
+            return GraphGen.triangular(square(nodes), square(nodes));
+        case 'honeycomb':
+            return GraphGen.honeycomb(square(nodes), square(nodes));
+        case 'hypercube':
+            return GraphGen.hypercube(Math.min(11, Math.max(1, Math.round(Math.log2(nodes)))));
+        case 'sierpinski':
+            return GraphGen.sierpinski(sierpinskiLevel(nodes));
+        case 'randomTree':
+            return GraphGen.randomTree(nodes, options);
+        case 'kAryTree':
+            return GraphGen.kAryTree(nodes, p);
         case 'dandelion':
             return GraphGen.dandelion(nodes, 100);
         case 'wagonWheel':
             return GraphGen.wagonWheel(nodes, 100);
+        case 'weakSparse':
+            return GraphGen.weakSparse(nodes, options);
+        case 'erdosRenyi':
+            return GraphGen.erdosRenyi(nodes, p, options);
+        case 'barabasiAlbert':
+            return GraphGen.barabasiAlbert(nodes, p, options);
+        case 'wattsStrogatz':
+            return GraphGen.wattsStrogatz(nodes, 6, p, options);
+        case 'randomGeometric':
+            return GraphGen.randomGeometric(nodes, p, options);
+        case 'stochasticBlock':
+            return GraphGen.stochasticBlock(nodes, p, {}, options);
+        case 'ringOfCliques':
+            return GraphGen.ringOfCliques(nodes, p);
+        case 'dense':
+            return GraphGen.dense(nodes);
         case 'grid':
-        default: {
-            const side = Math.max(1, Math.round(Math.sqrt(nodes)));
-            return GraphGen.grid(side, side);
-        }
+        default:
+            return GraphGen.grid(square(nodes), square(nodes));
     }
 }

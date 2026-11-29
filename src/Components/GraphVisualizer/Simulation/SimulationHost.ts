@@ -35,6 +35,8 @@ export class SimulationHost {
     private lastSnapshot: SimSnapshot | null = null;
     private publishedVersion = -1;
     private publishedStructure = 0;
+    /** The multilevel level last shown (undefined: not yet told about this structure) */
+    private publishedGroups: Int32Array | null | undefined = undefined;
     /**
      * While a command is handled, core events wait here, so they reach the UI
      * after the structure they belong to
@@ -99,6 +101,7 @@ export class SimulationHost {
         this.publishedStructure = core.structureVersion;
         this.shared = this.transport === 'shared' ? SharedPositions.create(core.nodeCount) : null;
         this.publishedVersion = -1;
+        this.publishedGroups = undefined;
         const positions = new Float64Array(core.nodeCount * 2);
         core.writePositions(positions);
         const change = core.lastChange;
@@ -130,6 +133,9 @@ export class SimulationHost {
                 break;
             case 'ungroup':
                 core.ungroup(command.ids);
+                break;
+            case 'expand':
+                core.expand(command.ids);
                 break;
             case 'flatten':
                 core.flatten();
@@ -208,6 +214,17 @@ export class SimulationHost {
                 this.publishedVersion = core.version;
             }
             this.publishMs += performance.now() - start;
+        }
+
+        // A multilevel layout's current level, whenever it changes
+        const groups = core.levelGroups;
+        if (groups !== this.publishedGroups) {
+            this.publishedGroups = groups;
+            const groupOf = groups ? groups.slice() : null;
+            this.port.post(
+                { type: 'levelGroups', structureVersion: core.structureVersion, groupOf },
+                groupOf ? [groupOf.buffer] : undefined
+            );
         }
 
         // HUD state: on any change of mode or status, otherwise throttled
