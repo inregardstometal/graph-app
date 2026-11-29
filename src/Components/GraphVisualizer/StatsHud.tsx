@@ -1,6 +1,9 @@
 import styled from '@emotion/styled';
 import { memo } from 'react';
 import { colors, fonts, glass, radius } from './theme';
+import { Sparkline } from './Sparkline';
+import { layoutMetrics } from 'Graph';
+import { formatMetricValue, formatNormalized, type MetricRecords } from './MetricsPanel';
 
 export type SimStatus = 'idle' | 'running' | 'continuous' | 'solving' | 'converged' | 'limit';
 
@@ -125,6 +128,31 @@ const ChartLabel = styled.div`
     margin-bottom: 4px;
 `;
 
+const MetricRows = styled.dl`
+    margin: 10px 0 0;
+    padding-top: 10px;
+    border-top: 1px solid ${colors.line};
+    font-size: 12px;
+
+    div {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+    }
+    dt {
+        color: ${colors.muted};
+    }
+    dd {
+        margin: 0;
+        font-family: ${fonts.mono};
+        color: ${colors.text};
+        font-variant-numeric: tabular-nums;
+    }
+    dd span {
+        color: ${colors.faint};
+    }
+`;
+
 const Selected = styled.div`
     margin-top: 12px;
     padding-top: 10px;
@@ -144,59 +172,20 @@ const Selected = styled.div`
 
 const formatEnergy = (e: number) => (e === 0 ? '0' : e < 1e-3 || e >= 1e5 ? e.toExponential(2) : e.toPrecision(4));
 
-/**
- * Line chart of log₁₀(energy) over recent frames
- */
-function Sparkline({ values }: { values: number[] }) {
-    const width = 268;
-    const height = 46;
-
-    if (values.length < 2) {
-        return <svg width={width} height={height} aria-hidden="true" />;
-    }
-
-    let min = Infinity;
-    let max = -Infinity;
-    for (const v of values) {
-        if (v < min) min = v;
-        if (v > max) max = v;
-    }
-    const span = max - min || 1;
-    const points = values.map((v, i) => [
-        (i / (values.length - 1)) * width,
-        height - 3 - ((v - min) / span) * (height - 6),
-    ]);
-    const line = points.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join('');
-    const [lastX, lastY] = points[points.length - 1];
-
-    return (
-        <svg width={width} height={height} aria-label="Energy over time">
-            <defs>
-                <linearGradient id="spark-stroke" x1="0" x2="1">
-                    <stop offset="0%" stopColor={colors.accent} />
-                    <stop offset="100%" stopColor={colors.accent2} />
-                </linearGradient>
-                <linearGradient id="spark-fill" x1="0" x2="0" y1="0" y2="1">
-                    <stop offset="0%" stopColor={colors.accent} stopOpacity={0.28} />
-                    <stop offset="100%" stopColor={colors.accent} stopOpacity={0} />
-                </linearGradient>
-            </defs>
-            <path d={`${line}L${width},${height}L0,${height}Z`} fill="url(#spark-fill)" />
-            <path d={line} fill="none" stroke="url(#spark-stroke)" strokeWidth={1.75} strokeLinejoin="round" />
-            <circle cx={lastX} cy={lastY} r={3} fill={colors.accent2} />
-        </svg>
-    );
-}
-
 interface Props {
     stats: SimStats;
     history: number[];
     nodes: number;
     edges: number;
     selected: SelectedNode | null;
+    metrics: MetricRecords;
 }
 
-function StatsHudImpl({ stats, history, nodes, edges, selected }: Props) {
+function StatsHudImpl({ stats, history, nodes, edges, selected, metrics }: Props) {
+    const computed = layoutMetrics.filter((m) => metrics[m.id]);
+    // Results older than the newest one (e.g. left out of live updates) are dimmed
+    const newest = Math.max(...computed.map((m) => metrics[m.id].iteration));
+
     const meta = statusMeta[stats.status];
     const active =
         stats.status === 'running' || stats.status === 'continuous' || stats.status === 'solving';
@@ -236,7 +225,31 @@ function StatsHudImpl({ stats, history, nodes, edges, selected }: Props) {
                 <span>log₁₀ energy</span>
                 <span>{history.length > 0 ? history[history.length - 1].toFixed(2) : '—'}</span>
             </ChartLabel>
-            <Sparkline values={history} />
+            <Sparkline values={history} width={268} height={46} label="Energy over time" />
+
+            {computed.length > 0 && (
+                <MetricRows aria-label="Layout metrics">
+                    {computed.map((metric) => {
+                        const { result, iteration } = metrics[metric.id];
+                        const stale = iteration < newest;
+                        return (
+                            <div
+                                key={metric.id}
+                                title={`Computed at iteration ${iteration.toLocaleString()}`}
+                                style={stale ? { opacity: 0.45 } : undefined}
+                            >
+                                <dt>{metric.name}</dt>
+                                <dd>
+                                    {formatMetricValue(result.value)}
+                                    {result.normalized !== null && result.normalized !== result.value && (
+                                        <span> · {formatNormalized(result.normalized)}</span>
+                                    )}
+                                </dd>
+                            </div>
+                        );
+                    })}
+                </MetricRows>
+            )}
 
             {selected && (
                 <Selected>

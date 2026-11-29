@@ -1,8 +1,9 @@
 import styled from '@emotion/styled';
-import { memo } from 'react';
+import { memo, useState } from 'react';
 import { colors, glass } from './theme';
 import { Slider, Toggle, Segmented, Section, Button, Hint } from './controls';
 import { FlameIcon } from './icons';
+import { MetricsPanel, type MetricRecords, type MetricSettings } from './MetricsPanel';
 import {
     layoutSpecs,
     displaySpecs,
@@ -38,13 +39,8 @@ const Header = styled.header`
     padding: 16px 18px 12px;
     border-bottom: 1px solid ${colors.line};
 
-    h2 {
-        margin: 0;
-        font-size: 14px;
-        font-weight: 600;
-    }
     p {
-        margin: 3px 0 0;
+        margin: -4px 0 0;
         font-size: 11.5px;
         color: ${colors.faint};
     }
@@ -88,9 +84,32 @@ interface Props {
     onLayoutChange: (patch: Partial<LayoutParams>) => void;
     onDisplayChange: (patch: Partial<DisplayParams>) => void;
     onReheat: () => void;
+    metricSettings: MetricSettings;
+    metricRecords: MetricRecords;
+    onMetricSettingsChange: (patch: Partial<MetricSettings>) => void;
+    onComputeMetric: (id?: string) => void;
 }
 
-function ControlPanelImpl({ layout, display, onLayoutChange, onDisplayChange, onReheat }: Props) {
+type Tab = 'parameters' | 'metrics';
+
+const tabs: { value: Tab; label: string }[] = [
+    { value: 'parameters', label: 'Parameters' },
+    { value: 'metrics', label: 'Metrics' },
+];
+
+function ControlPanelImpl({
+    layout,
+    display,
+    onLayoutChange,
+    onDisplayChange,
+    onReheat,
+    metricSettings,
+    metricRecords,
+    onMetricSettingsChange,
+    onComputeMetric,
+}: Props) {
+    const [tab, setTab] = useState<Tab>('parameters');
+
     // Renders a slider for a numeric layout parameter
     const layoutSlider = (key: keyof typeof layoutSpecs, disabled?: boolean) => (
         <Slider
@@ -112,92 +131,116 @@ function ControlPanelImpl({ layout, display, onLayoutChange, onDisplayChange, on
     );
 
     return (
-        <Panel aria-label="Layout parameters">
+        <Panel aria-label="Controls">
             <Header>
-                <h2>Parameters</h2>
-                <p>Changes apply live. Double-click a slider to reset it.</p>
+                <Segmented
+                    options={tabs.map((t) => ({
+                        ...t,
+                        label: t.value === 'metrics' && metricSettings.live ? `${t.label} ●` : t.label,
+                    }))}
+                    value={tab}
+                    onChange={setTab}
+                />
+                <p>
+                    {tab === 'parameters'
+                        ? 'Changes apply live. Double-click a slider to reset it.'
+                        : 'Measure the quality of the current layout.'}
+                </p>
             </Header>
 
-            <Scroll>
-                <Section title="Algorithm" aside={layout.algorithm === 'bh' ? 'O(n log n)' : 'O(n²)'}>
-                    <Segmented
-                        options={algorithmOptions}
-                        value={layout.algorithm}
-                        onChange={(algorithm) => onLayoutChange({ algorithm })}
+            {tab === 'metrics' ? (
+                <Scroll>
+                    <MetricsPanel
+                        settings={metricSettings}
+                        records={metricRecords}
+                        onSettingsChange={onMetricSettingsChange}
+                        onCompute={onComputeMetric}
                     />
-                    {layout.algorithm === 'bh' ? (
-                        layoutSlider('theta')
-                    ) : (
-                        <Hint>Exact repulsion between every pair of nodes. Best for small graphs.</Hint>
-                    )}
-                </Section>
+                </Scroll>
+            ) : (
+                <>
+                    <Scroll>
+                        <Section title="Algorithm" aside={layout.algorithm === 'bh' ? 'O(n log n)' : 'O(n²)'}>
+                            <Segmented
+                                options={algorithmOptions}
+                                value={layout.algorithm}
+                                onChange={(algorithm) => onLayoutChange({ algorithm })}
+                            />
+                            {layout.algorithm === 'bh' ? (
+                                layoutSlider('theta')
+                            ) : (
+                                <Hint>Exact repulsion between every pair of nodes. Best for small graphs.</Hint>
+                            )}
+                        </Section>
 
-                <Section title="Forces">
-                    {layoutSlider('C')}
-                    {layoutSlider('spacing')}
-                    {layoutSlider('minDist')}
-                </Section>
+                        <Section title="Forces">
+                            {layoutSlider('C')}
+                            {layoutSlider('spacing')}
+                            {layoutSlider('minDist')}
+                        </Section>
 
-                <Section title="Cooling">
-                    {layoutSlider('initStepSize')}
-                    {layoutSlider('coolingFactor')}
-                    {layoutSlider('heatingPatience')}
-                </Section>
+                        <Section title="Cooling">
+                            {layoutSlider('initStepSize')}
+                            {layoutSlider('coolingFactor')}
+                            {layoutSlider('heatingPatience')}
+                        </Section>
 
-                <Section title="Convergence">
-                    <Hint>Used by Run (until converged) and Solve. Continuous runs keep going regardless.</Hint>
-                    {layoutSlider('staleThreshold')}
-                    {layoutSlider('stalePatience')}
-                    {layoutSlider('minIterations')}
-                    {layoutSlider('maxIterations')}
-                </Section>
+                        <Section title="Convergence">
+                            <Hint>Used by Run (until converged) and Solve. Continuous runs keep going regardless.</Hint>
+                            {layoutSlider('staleThreshold')}
+                            {layoutSlider('stalePatience')}
+                            {layoutSlider('minIterations')}
+                            {layoutSlider('maxIterations')}
+                        </Section>
 
-                <Section title="Simulation">
-                    {layoutSlider('stepsPerFrame')}
-                    {layoutSlider('frameDelay')}
-                    {layoutSlider('kickStrength')}
-                    <Toggle
-                        label="Restart after kick"
-                        hint="Kicking a paused or converged graph starts a run until it converges again"
-                        checked={layout.restartOnKick}
-                        onChange={(restartOnKick) => onLayoutChange({ restartOnKick })}
-                    />
-                </Section>
+                        <Section title="Simulation">
+                            {layoutSlider('stepsPerFrame')}
+                            {layoutSlider('frameDelay')}
+                            {layoutSlider('kickStrength')}
+                            <Toggle
+                                label="Restart after kick"
+                                hint="Kicking a paused or converged graph starts a run until it converges again"
+                                checked={layout.restartOnKick}
+                                onChange={(restartOnKick) => onLayoutChange({ restartOnKick })}
+                            />
+                        </Section>
 
-                <Section title="Display" defaultOpen={false}>
-                    {displaySlider('nodeSize')}
-                    {displaySlider('edgeOpacity')}
-                    <Toggle
-                        label="Color by degree"
-                        checked={display.colorByDegree}
-                        onChange={(colorByDegree) => onDisplayChange({ colorByDegree })}
-                    />
-                    <Toggle
-                        label="Show labels"
-                        checked={display.showLabels}
-                        onChange={(showLabels) => onDisplayChange({ showLabels })}
-                    />
-                    <Toggle
-                        label="Follow layout"
-                        hint="Keep the whole graph in view while the layout runs"
-                        checked={display.autoFit}
-                        onChange={(autoFit) => onDisplayChange({ autoFit })}
-                    />
-                </Section>
-            </Scroll>
+                        <Section title="Display" defaultOpen={false}>
+                            {displaySlider('nodeSize')}
+                            {displaySlider('edgeOpacity')}
+                            <Toggle
+                                label="Color by degree"
+                                checked={display.colorByDegree}
+                                onChange={(colorByDegree) => onDisplayChange({ colorByDegree })}
+                            />
+                            <Toggle
+                                label="Show labels"
+                                checked={display.showLabels}
+                                onChange={(showLabels) => onDisplayChange({ showLabels })}
+                            />
+                            <Toggle
+                                label="Follow layout"
+                                hint="Keep the whole graph in view while the layout runs"
+                                checked={display.autoFit}
+                                onChange={(autoFit) => onDisplayChange({ autoFit })}
+                            />
+                        </Section>
+                    </Scroll>
 
-            <Footer>
-                <Button type="button" onClick={onReheat} title="Reset the current step size to the initial step">
-                    <FlameIcon /> Reheat
-                </Button>
-                <Button
-                    type="button"
-                    onClick={() => onLayoutChange({ ...defaultLayoutParams, algorithm: layout.algorithm })}
-                    title="Restore default parameters"
-                >
-                    Defaults
-                </Button>
-            </Footer>
+                    <Footer>
+                        <Button type="button" onClick={onReheat} title="Reset the current step size to the initial step">
+                            <FlameIcon /> Reheat
+                        </Button>
+                        <Button
+                            type="button"
+                            onClick={() => onLayoutChange({ ...defaultLayoutParams, algorithm: layout.algorithm })}
+                            title="Restore default parameters"
+                        >
+                            Defaults
+                        </Button>
+                    </Footer>
+                </>
+            )}
         </Panel>
     );
 }

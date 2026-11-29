@@ -1,11 +1,17 @@
 import cytoscape from 'cytoscape';
 import styled from '@emotion/styled';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BHLayout, type FRLayout } from 'Graph';
+import { BHLayout, indexEdges, layoutMetrics, type FRLayout, type IndexedEdge } from 'Graph';
 import { Vec2D } from 'Utils';
 import { colors, fonts, glass, radius, accentGradient } from './theme';
 import { Button, IconButton, Kbd, Select, Slider } from './controls';
 import { ControlPanel } from './ControlPanel';
+import {
+    defaultMetricSettings,
+    liveMetricIds,
+    type MetricRecords,
+    type MetricSettings,
+} from './MetricsPanel';
 import { StatsHud, type SelectedNode, type SimStats, type SimStatus } from './StatsHud';
 import { buildStylesheet } from './graphStyle';
 import { PerfMeter } from './PerfMeter';
@@ -255,6 +261,8 @@ const DOCK_INSET = 92;
 const FIT_MARGIN = 32;
 const MAX_FIT_ZOOM = 2;
 const HISTORY_LENGTH = 240;
+/** Values kept for each metric's history chart */
+const METRIC_HISTORY = 120;
 /** Per-frame time budget while solving, leaving headroom for rendering */
 const SOLVE_BUDGET_MS = 14;
 
@@ -304,6 +312,21 @@ const GraphVisualizer = () => {
     const selectedIndexRef = useRef<number | null>(null);
     const historyRef = useRef<number[]>([]);
     const perfRef = useRef(createPerfCounters());
+
+    /*
+        METRICS
+    */
+    const [metricSettings, setMetricSettings] = useState<MetricSettings>(defaultMetricSettings);
+    const [metricRecords, setMetricRecords] = useState<MetricRecords>({});
+    const metricSettingsRef = useRef(metricSettings);
+    const metricRecordsRef = useRef<MetricRecords>({});
+    // Edges as index pairs into layout.nodeList, built once per graph
+    const edgePairsRef = useRef<IndexedEdge[]>([]);
+    const lastMetricIterationRef = useRef(0);
+
+    useEffect(() => {
+        metricSettingsRef.current = metricSettings;
+    }, [metricSettings]);
     const layoutParamsRef = useRef(layoutParams);
     const displayRef = useRef(display);
 
@@ -417,6 +440,35 @@ const GraphVisualizer = () => {
         }
     }, []);
 
+    /** Evaluate the given metrics (all by default) on the current positions */
+    const computeMetrics = useCallback((ids?: readonly string[]) => {
+        const layout = layoutRef.current;
+        if (!layout) return;
+
+        // The layout's live nodes satisfy the metric input directly
+        const input = { nodes: layout.nodeList, edges: edgePairsRef.current };
+        const records = { ...metricRecordsRef.current };
+        for (const metric of layoutMetrics) {
+            if (ids !== undefined && !ids.includes(metric.id)) continue;
+            const result = metric.evaluate(input);
+            const previous = records[metric.id]?.history ?? [];
+            records[metric.id] = {
+                result,
+                iteration: layout.iteration,
+                history: [...previous.slice(-(METRIC_HISTORY - 1)), result.value],
+            };
+        }
+        metricRecordsRef.current = records;
+        lastMetricIterationRef.current = layout.iteration;
+        setMetricRecords(records);
+    }, []);
+
+    const clearMetrics = useCallback(() => {
+        metricRecordsRef.current = {};
+        lastMetricIterationRef.current = 0;
+        setMetricRecords({});
+    }, []);
+
     /** Generate a new graph and load it into the layout and the renderer */
     const loadGraph = useCallback(
         (type: GraphType, n: number) => {
@@ -463,12 +515,17 @@ const GraphVisualizer = () => {
             grabbedRef.current.clear();
             selectedIndexRef.current = null;
             historyRef.current = [];
+            edgePairsRef.current = indexEdges(
+                layout.nodeList.map((node) => node.id),
+                snapshot.edges.map((edge) => edge.data)
+            );
+            clearMetrics();
 
             setCounts({ nodes: snapshot.nodes.length, edges: snapshot.edges.length });
             fit();
             publish('idle');
         },
-        [fit, publish]
+        [fit, publish, clearMetrics]
     );
 
     /*
@@ -585,6 +642,8 @@ const GraphVisualizer = () => {
 
         const stop = (status: SimStatus) => {
             setMode('idle');
+            // One final measurement of where the layout came to rest
+            if (metricSettingsRef.current.live) computeMetrics(liveMetricIds(metricSettingsRef.current));
             publish(status);
             if (status !== 'idle') fit();
         };
@@ -636,6 +695,12 @@ const GraphVisualizer = () => {
             perf.iterations += layout.iteration - iterationsBefore;
             recordEnergy();
 
+            // Live metrics. abs() also catches the iteration count resetting.
+            const metrics = metricSettingsRef.current;
+            if (metrics.live && Math.abs(layout.iteration - lastMetricIterationRef.current) >= metrics.interval) {
+                computeMetrics(liveMetricIds(metrics));
+            }
+
             // Stopping
             if (mode === 'continuous') {
                 if (converged) layout.wake();
@@ -650,7 +715,7 @@ const GraphVisualizer = () => {
         layoutRef.current?.wake();
         raf = requestAnimationFrame(frame);
         return () => cancelAnimationFrame(raf);
-    }, [mode, fit, publish, recordEnergy, syncPositions]);
+    }, [mode, fit, publish, recordEnergy, syncPositions, computeMetrics]);
 
     /*
         ACTIONS
@@ -731,6 +796,20 @@ const GraphVisualizer = () => {
     const updateDisplay = useCallback(
         (patch: Partial<DisplayParams>) => setDisplay((d) => ({ ...d, ...patch })),
         []
+    );
+    const updateMetricSettings = useCallback(
+        (patch: Partial<MetricSettings>) => {
+            const next = { ...metricSettingsRef.current, ...patch };
+            setMetricSettings(next);
+            // Show values straight away when live updates are switched on
+            if (patch.live) computeMetrics(liveMetricIds(next));
+        },
+        [computeMetrics]
+    );
+    /** Manual compute from the panel: one metric, or all of them */
+    const computeFromPanel = useCallback(
+        (id?: string) => computeMetrics(id === undefined ? undefined : [id]),
+        [computeMetrics]
     );
 
     const typeInfo = graphTypes.find((t) => t.value === graphType)!;
@@ -848,6 +927,7 @@ const GraphVisualizer = () => {
                 nodes={counts.nodes}
                 edges={counts.edges}
                 selected={selected}
+                metrics={metricRecords}
             />
 
             <Dock role="toolbar" aria-label="Playback">
@@ -928,6 +1008,10 @@ const GraphVisualizer = () => {
                     onLayoutChange={updateLayout}
                     onDisplayChange={updateDisplay}
                     onReheat={reheat}
+                    metricSettings={metricSettings}
+                    metricRecords={metricRecords}
+                    onMetricSettingsChange={updateMetricSettings}
+                    onComputeMetric={computeFromPanel}
                 />
             )}
         </Stage>
