@@ -108,7 +108,7 @@ const produceInfo = (info: any): HTMLElement[] => {
     }
 }
 
-const stylesheet: cytoscape.Stylesheet[] = [
+const stylesheet: cytoscape.StylesheetJson = [
     {
         selector: 'node',
         style: {
@@ -150,7 +150,7 @@ const GraphVisualizer = ({}: Props) => {
     const [graphType, setGraphType] = useState<string>("weakSparse");
 
     const [int, setInt] = useState<number>(25);
-    const [interCode, setInterCode] = useState<NodeJS.Timeout | null>(null);
+    const [interCode, setInterCode] = useState<ReturnType<typeof setInterval> | null>(null);
     const iteration = useRef<number>(0);
 
     useEffect(() => {

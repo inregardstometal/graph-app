@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, type JSX } from 'react';
 import { GraphGen, FlatGraph } from 'Graph';
 import { GraphRenderer } from 'Render';
 

@@ -1,9 +1,8 @@
 import { useEffect, useRef } from "react";
-import type { MutableRefObject } from 'react';
 
-export function usePrevious<T>(value: T): MutableRefObject<T | undefined>['current'] {
+export function usePrevious<T>(value: T): T | undefined {
 
-  const ref = useRef<T>();
+  const ref = useRef<T | undefined>(undefined);
 
   useEffect(() => {
     ref.current = value;
@@ -11,4 +10,3 @@ export function usePrevious<T>(value: T): MutableRefObject<T | undefined>['curre
 
   return ref.current;
 }
-
