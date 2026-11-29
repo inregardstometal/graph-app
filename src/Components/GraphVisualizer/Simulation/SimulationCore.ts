@@ -1,12 +1,25 @@
 import {
     CompoundQualityMetric,
     Graph,
+    GraphHierarchy,
+    ManualGrouping,
     MonteCarloLayout,
+    MultilevelCoarsener,
+    defaultMultilevelOptions,
+    flattenPositioned,
+    getCoarseningAlgorithm,
     layoutMetrics,
+    positionArrayOf,
+    positionMapOf,
     qualityMetric,
+    ungroupPositioned,
+    type CoarseningLevel,
+    type HierarchySpec,
     type IndexedEdge,
     type IterativeLayout,
     type MetricResult,
+    type MultilevelOptions,
+    type PositionMap,
 } from 'Graph';
 import { Vec2D } from 'Utils';
 import { createLayout, applyLayoutParams, layoutMatches, switchLayout, type LayoutParams } from '../params';
@@ -21,6 +34,8 @@ import type {
     SimMode,
     SimSnapshot,
     SimStatus,
+    StructureReason,
+    ViewSpec,
 } from './protocol';
 
 /** Values kept for each metric's history chart */
@@ -33,6 +48,14 @@ const SCORE_COST_MULTIPLIER = 8;
 export interface CoreListener {
     metrics(records: MetricRecords): void;
     scores(scores: NodeScores | null): void;
+}
+
+/** The last change to the visible graph */
+export interface StructureChange {
+    reason: StructureReason;
+    /** Groups it created */
+    created: string[];
+    levels?: CoarseningLevel[];
 }
 
 /** Work done since the counters were last reset */
@@ -53,7 +76,12 @@ export interface CoreCounters {
  */
 export class SimulationCore {
     private layout: IterativeLayout | null = null;
+    /** The visible graph, as the layout sees it */
     private graph: Graph | null = null;
+    /** Ground truth plus groups; the visible graph is its view */
+    private hierarchy: GraphHierarchy | null = null;
+    private _structureVersion = 0;
+    private _lastChange: StructureChange = { reason: 'load', created: [] };
     private edges: IndexedEdge[] = [];
     private params: LayoutParams | null = null;
     private metricSettings: MetricSettings | null = null;
@@ -97,6 +125,13 @@ export class SimulationCore {
     get loaded() {
         return this.layout !== null;
     }
+    /** Bumped whenever the visible graph changes (load, grouping) */
+    get structureVersion() {
+        return this._structureVersion;
+    }
+    get lastChange(): Readonly<StructureChange> {
+        return this._lastChange;
+    }
 
     resetCounters(): void {
         this.counters.iterations = 0;
@@ -108,34 +143,160 @@ export class SimulationCore {
     /*
         SETUP
     */
-    load(spec: GraphSpec, params: LayoutParams, metrics: MetricSettings, scores: ScoreRequest, positions?: Float64Array) {
-        // Nodes in spec order, so index i is the same node on both sides
-        this.graph = new Graph({
-            nodes: spec.ids.map((id) => Graph.node(id)),
-            edges: spec.edges.map((e) => Graph.edge(e.id, spec.ids[e.source], spec.ids[e.target])),
-        });
+    /**
+     * Load a ground-truth graph, optionally with groups over it and starting
+     * positions for the resulting visible graph
+     */
+    load(
+        spec: GraphSpec,
+        params: LayoutParams,
+        metrics: MetricSettings,
+        scores: ScoreRequest,
+        positions?: Float64Array,
+        hierarchy?: HierarchySpec
+    ) {
         this.params = params;
         this.metricSettings = metrics;
         this.scoreRequest = scores;
-        this.edges = spec.edges.map((e) => [e.source, e.target] as IndexedEdge);
+        try {
+            this.hierarchy = new GraphHierarchy(spec, hierarchy);
+        } catch {
+            // Groups that don't fit this graph: start from the ground truth
+            this.hierarchy = new GraphHierarchy(spec);
+        }
+        this.layout = null;
+        this._mode = 'idle';
+        this._status = 'idle';
+        this.rebuild({ reason: 'load', created: [] }, positions);
+    }
 
+    /**
+     * Build a layout for the hierarchy's current view, starting from the given
+     * positions (a grid when there are none). A run in progress carries on.
+     */
+    private rebuild(change: StructureChange, positions?: Float64Array) {
+        const hierarchy = this.hierarchy;
+        const params = this.params;
+        if (!hierarchy || !params) return;
+        const view = hierarchy.view();
+        // Nodes in view order, so index i is the same node on both sides
+        this.graph = new Graph({
+            nodes: view.ids.map((id) => Graph.node(id)),
+            edges: view.edges.map((e) => Graph.edge(e.id, view.ids[e.source], view.ids[e.target])),
+        });
+        this.edges = view.edges.map((e) => [e.source, e.target] as IndexedEdge);
+
+        const previous = this.layout;
         const layout = createLayout(this.graph, params);
         layout.initialize();
         if (positions && positions.length === layout.nodeList.length * 2) {
             layout.nodeList.forEach((node, i) => {
                 node.r = new Vec2D([positions[2 * i], positions[2 * i + 1]]);
             });
+            // Carry on gently from where the previous structure was
+            if (previous) layout.warmStartFrom(previous);
         }
         this.layout = layout;
+        this.runStart = 0;
         this.configureObjective();
 
         this.records = {};
         this.grabbed.clear();
-        this._mode = 'idle';
-        this._status = 'idle';
+        this._structureVersion++;
+        this._lastChange = change;
         this.snap();
-        this.listener.metrics(this.records);
+        if (this.metricSettings?.live && change.reason !== 'load') {
+            this.computeMetrics(liveMetricIds(this.metricSettings));
+        } else {
+            this.listener.metrics(this.records);
+        }
         this.refreshScores();
+    }
+
+    /*
+        COARSENING
+    */
+    /** The visible graph, for the renderer */
+    viewSpec(): ViewSpec {
+        const view = this.hierarchy?.view();
+        if (!view) return { ids: [], nodes: [], edges: [] };
+        return {
+            ids: view.ids,
+            nodes: view.nodes.map(({ kind, label, leafCount, height }) => ({ kind, label, leafCount, height })),
+            edges: view.edges.map(({ id, source, target, weight, synthetic }) => ({ id, source, target, weight, synthetic })),
+        };
+    }
+
+    hierarchySpec(): HierarchySpec {
+        return this.hierarchy?.toSpec() ?? { groups: [] };
+    }
+
+    /**
+     * Edit the hierarchy, then rebuild if the visible graph changed. The edit
+     * gets current positions by id, and places the nodes it adds or uncovers.
+     */
+    private restructure(
+        reason: StructureReason,
+        edit: (hierarchy: GraphHierarchy, positions: PositionMap) => Omit<StructureChange, 'reason'> | null
+    ) {
+        const hierarchy = this.hierarchy;
+        if (!hierarchy || !this.layout) return;
+        const before = hierarchy.view();
+        const xy = new Float64Array(before.ids.length * 2);
+        this.writePositions(xy);
+        const positions = positionMapOf(before.ids, xy);
+        const change = edit(hierarchy, positions);
+        if (!change) return;
+        this.rebuild({ reason, ...change }, positionArrayOf(hierarchy.view().ids, positions));
+    }
+
+    /** Coalesce the selected visible nodes, plus both ends of the selected edges, into one group */
+    group(nodeIds: readonly string[], edgeIds: readonly string[], label?: string): void {
+        this.restructure('group', (hierarchy, positions) => {
+            const view = hierarchy.view();
+            const nodeIndex = new Map(view.ids.map((id, i) => [id, i]));
+            const edgeIndex = new Map(view.edges.map((e, i) => [e.id, i]));
+            const nodes = nodeIds.map((id) => nodeIndex.get(id)).filter((i): i is number => i !== undefined);
+            const edges = edgeIds.map((id) => edgeIndex.get(id)).filter((i): i is number => i !== undefined);
+            const levels = new MultilevelCoarsener(new ManualGrouping(), { maxLevels: 1, minNodes: 1, minReduction: 0 }).run(
+                hierarchy,
+                positions,
+                { nodes, edges, name: label }
+            );
+            return levels.length ? { created: levels.flatMap((l) => l.groups) } : null;
+        });
+    }
+
+    /** Dissolve visible groups one level, laying their children back out around them */
+    ungroup(ids: readonly string[]): void {
+        this.restructure('ungroup', (hierarchy, positions) => {
+            const targets = ids.filter((id) => hierarchy.isGroup(id) && hierarchy.isRoot(id));
+            for (const id of targets) ungroupPositioned(hierarchy, id, positions, this.params?.spacing);
+            return targets.length ? { created: [] } : null;
+        });
+    }
+
+    /** Back to the ground-truth topology */
+    flatten(): void {
+        this.restructure('flatten', (hierarchy, positions) => {
+            if (hierarchy.isFlat) return null;
+            flattenPositioned(hierarchy, positions, this.params?.spacing);
+            return { created: [] };
+        });
+    }
+
+    /** Run a registered coarsening algorithm over one or more levels */
+    coarsen(algorithmId: string, options?: Readonly<Record<string, unknown>>, levels?: Partial<MultilevelOptions>): void {
+        const algorithm = getCoarseningAlgorithm(algorithmId);
+        if (!algorithm) throw new Error(`Unknown coarsening algorithm: ${algorithmId}`);
+        this.restructure('coarsen', (hierarchy, positions) => {
+            const done = new MultilevelCoarsener(algorithm, { ...defaultMultilevelOptions, ...levels }).run(
+                hierarchy,
+                positions,
+                options
+            );
+            return done.length ? { created: done.flatMap((l) => l.groups), levels: done } : null;
+        });
     }
 
     setParams(params: LayoutParams): void {

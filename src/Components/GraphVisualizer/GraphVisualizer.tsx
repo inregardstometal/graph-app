@@ -1,6 +1,6 @@
 import styled from '@emotion/styled';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Graph } from 'Graph';
+import type { Graph, HierarchySpec } from 'Graph';
 import { colors, fonts, glass, radius, accentGradient } from '../UI/theme';
 import { Button, IconButton, Kbd, Select, Slider, type ParamSpec } from '../UI/controls';
 import { ControlPanel } from './Panel/ControlPanel';
@@ -11,6 +11,7 @@ import type { ScoreLegend } from './Panel/NodeColoringSection';
 import { createView } from './Rendering/createView';
 import type { GraphView, RendererKind, ViewEvents, ViewGraph } from './Rendering/GraphView';
 import { PerfMeter } from './Overlays/PerfMeter';
+import { GroupBar } from './Overlays/GroupBar';
 import { createPerfCounters } from './Overlays/perf';
 import { SpeedControl } from './Playback/SpeedControl';
 import { DEFAULT_SPEED, SnapshotInterpolator, playbackRate, stepSpeed } from './Playback/playback';
@@ -293,6 +294,42 @@ function graphSpecOf(graph: Graph): GraphSpec {
     return { ids, edges };
 }
 
+/** Nodes and edges gathered for grouping, by id in the visible graph */
+interface Picks {
+    nodes: readonly string[];
+    edges: readonly string[];
+    /** Nodes grouping them would cover (picked nodes plus ends of picked edges) */
+    size: number;
+    /** Picked nodes that are groups */
+    groups: readonly string[];
+}
+
+/** Nothing picked for grouping */
+const noPicks: Picks = { nodes: [], edges: [], size: 0, groups: [] };
+
+function picksOf(graph: ViewGraph, nodes: readonly number[], edges: readonly number[]): Picks {
+    const members = new Set(nodes);
+    for (const i of edges) {
+        const e = graph.edges[i];
+        if (e) members.add(e.source).add(e.target);
+    }
+    return {
+        nodes: nodes.map((i) => graph.ids[i]),
+        edges: edges.map((i) => graph.edges[i].id),
+        size: members.size,
+        groups: nodes.filter((i) => graph.nodes?.[i]?.kind === 'group').map((i) => graph.ids[i]),
+    };
+}
+
+/** How coarsened the visible graph is */
+interface Grouping {
+    groups: number;
+    /** Deepest nesting */
+    depth: number;
+    /** Ground-truth nodes */
+    leaves: number;
+}
+
 const idleStats: SimStats = {
     status: 'idle',
     iteration: 0,
@@ -323,6 +360,8 @@ const GraphVisualizer = () => {
     const [metricSettings, setMetricSettings] = useState<MetricSettings>(defaultMetricSettings);
     const [metricRecords, setMetricRecords] = useState<MetricRecords>({});
     const [scoreLegend, setScoreLegend] = useState<ScoreLegend | null>(null);
+    const [picks, setPicks] = useState<Picks>(noPicks);
+    const [grouping, setGrouping] = useState<Grouping>({ groups: 0, depth: 0, leaves: 0 });
 
     /*
         REFS (state the render loop and event handlers read without re-rendering)
@@ -330,8 +369,10 @@ const GraphVisualizer = () => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const viewRef = useRef<GraphView | null>(null);
     const clientRef = useRef<SimulationClient | null>(null);
-    // The graph as sent to the simulation and the renderer
+    // The ground truth as sent to the simulation, the groups over it, and the
+    // visible graph the renderer draws (both as the simulation last reported)
     const specRef = useRef<GraphSpec | null>(null);
+    const hierarchyRef = useRef<HierarchySpec>({ groups: [] });
     const viewGraphRef = useRef<ViewGraph | null>(null);
     const degreesRef = useRef<number[]>([]);
     // Positions: as last read from the simulation, and as drawn
@@ -406,12 +447,17 @@ const GraphVisualizer = () => {
 
     const readSelected = useCallback((): SelectedNode | null => {
         const index = selectedIndexRef.current;
-        const spec = specRef.current;
-        if (index === null || !spec) return null;
+        const graph = viewGraphRef.current;
+        if (index === null || !graph || index >= graph.ids.length) return null;
         const drawn = drawnRef.current;
         const scores = nodeScoresRef.current;
+        const meta = graph.nodes?.[index];
         return {
-            id: spec.ids[index],
+            id: graph.ids[index],
+            group:
+                meta?.kind === 'group'
+                    ? { label: meta.label, leafCount: meta.leafCount, height: meta.height ?? 1 }
+                    : undefined,
             degree: degreesRef.current[index] ?? 0,
             x: drawn[2 * index] ?? 0,
             y: drawn[2 * index + 1] ?? 0,
@@ -424,9 +470,51 @@ const GraphVisualizer = () => {
     /*
         SIMULATION EVENTS
     */
+    /** A new visible graph from the simulation: draw it, and reset everything indexed by node */
+    const applyStructure = useCallback(
+        (event: Extract<SimEvent, { type: 'structure' }>) => {
+            const { graph, positions, hierarchy } = event;
+            const count = graph.ids.length;
+            const degrees = Array.from({ length: count }, () => 0);
+            for (const e of graph.edges) {
+                degrees[e.source]++;
+                degrees[e.target]++;
+            }
+            const viewGraph: ViewGraph = { ids: graph.ids, edges: graph.edges, degrees, positions, nodes: graph.nodes };
+            viewGraphRef.current = viewGraph;
+            hierarchyRef.current = hierarchy;
+            degreesRef.current = degrees;
+            readBufferRef.current = new Float64Array(count * 2);
+            drawnRef.current = Float64Array.from(positions);
+            interpRef.current.push(positions, true, performance.now());
+            lastReadRef.current = { version: -1, snapVersion: -1 };
+            regionKeyRef.current = '';
+            grabbedRef.current.clear();
+            selectedIndexRef.current = null;
+            nodeScoresRef.current = null;
+            historyRef.current = [];
+            viewRef.current?.setGraph(viewGraph);
+
+            setPicks(noPicks);
+            setSelected(null);
+            setCounts({ nodes: count, edges: graph.edges.length });
+            setGrouping({
+                groups: hierarchy.groups.length,
+                depth: graph.nodes.reduce((d, n) => Math.max(d, n.height), 0),
+                leaves: graph.nodes.reduce((sum, n) => sum + n.leafCount, 0),
+            });
+            if (event.reason === 'load') setMetricRecords({});
+            if (event.reason === 'load' || displayRef.current.autoFit) fit();
+        },
+        [fit]
+    );
+
     const handleEvent = useCallback(
         (event: SimEvent) => {
             switch (event.type) {
+                case 'structure':
+                    applyStructure(event);
+                    break;
                 case 'frame': {
                     const snapshot = event.snapshot;
                     const previous = snapshotRef.current;
@@ -479,7 +567,7 @@ const GraphVisualizer = () => {
                     break;
             }
         },
-        [fit, readSelected]
+        [applyStructure, fit, readSelected]
     );
 
     /*
@@ -521,63 +609,36 @@ const GraphVisualizer = () => {
     /*
         GRAPH LOADING
     */
-    /** Send a graph (with optional starting positions) to the current client */
-    const sendLoad = useCallback((spec: GraphSpec, positions?: Float64Array) => {
-        send({
-            type: 'load',
-            graph: spec,
-            params: layoutParamsRef.current,
-            metrics: metricSettingsRef.current,
-            scores: scoreRequest(displayRef.current),
-            rate: rateFor(layoutParamsRef.current, speedRef.current),
-            positions,
-        });
-    }, [send]);
+    /** Send a ground-truth graph (with optional groups and starting positions) to the current client */
+    const sendLoad = useCallback(
+        (spec: GraphSpec, positions?: Float64Array, hierarchy?: HierarchySpec) => {
+            send({
+                type: 'load',
+                graph: spec,
+                params: layoutParamsRef.current,
+                metrics: metricSettingsRef.current,
+                scores: scoreRequest(displayRef.current),
+                rate: rateFor(layoutParamsRef.current, speedRef.current),
+                positions,
+                hierarchy,
+            });
+        },
+        [send]
+    );
 
-    /** Generate a new graph, give it to the simulation and the renderer, and start it */
+    /**
+     * Generate a new graph, give it to the simulation, and start it. The
+     * renderer gets it back from the simulation, with starting positions.
+     */
     const loadGraph = useCallback(
         (type: GraphType, n: number) => {
-            const view = viewRef.current;
-            if (!view) return;
             const spec = graphSpecOf(generateGraph(type, n));
-            const count = spec.ids.length;
-
-            // The simulation starts nodes on this same grid
-            const spacing = layoutParamsRef.current.spacing;
-            const side = Math.ceil(Math.sqrt(count));
-            const positions = new Float64Array(count * 2);
-            for (let i = 0; i < count; i++) {
-                positions[2 * i] = (i % side) * spacing;
-                positions[2 * i + 1] = Math.floor(i / side) * spacing;
-            }
-            const degrees = Array.from({ length: count }, () => 0);
-            for (const e of spec.edges) {
-                degrees[e.source]++;
-                degrees[e.target]++;
-            }
-
-            const viewGraph: ViewGraph = { ids: spec.ids, edges: spec.edges, degrees, positions };
             specRef.current = spec;
-            viewGraphRef.current = viewGraph;
-            degreesRef.current = degrees;
-            readBufferRef.current = new Float64Array(count * 2);
-            drawnRef.current = Float64Array.from(positions);
-            interpRef.current.push(positions, true, performance.now());
-            lastReadRef.current = { version: -1, snapVersion: -1 };
-            regionKeyRef.current = '';
-            grabbedRef.current.clear();
-            selectedIndexRef.current = null;
-            nodeScoresRef.current = null;
-            historyRef.current = [];
-            view.setGraph(viewGraph);
-            setMetricRecords({});
-            setCounts({ nodes: count, edges: spec.edges.length });
-            fit();
-
+            hierarchyRef.current = { groups: [] };
             sendLoad(spec);
             send({ type: 'run', mode: 'running' });
         },
-        [fit, send, sendLoad]
+        [send, sendLoad]
     );
 
     /*
@@ -603,6 +664,11 @@ const GraphVisualizer = () => {
                     selectedIndexRef.current = i;
                     setSelected(readSelected());
                 },
+                onPickChange: (nodes, edges) => {
+                    const graph = viewGraphRef.current;
+                    if (!graph) return;
+                    setPicks(picksOf(graph, nodes, edges));
+                },
                 onResize: () => {
                     if (displayRef.current.autoFit) fit();
                 },
@@ -612,6 +678,7 @@ const GraphVisualizer = () => {
             grabbedRef.current.clear();
             selectedIndexRef.current = null;
             setSelected(null);
+            setPicks(noPicks);
 
             const graph = viewGraphRef.current;
             if (graph) {
@@ -644,7 +711,7 @@ const GraphVisualizer = () => {
             }
             const spec = specRef.current;
             if (spec) {
-                sendLoad(spec, Float64Array.from(drawnRef.current));
+                sendLoad(spec, Float64Array.from(drawnRef.current), hierarchyRef.current);
                 const running = modeRef.current;
                 if (running !== 'idle') send({ type: 'run', mode: running });
             }
@@ -734,6 +801,51 @@ const GraphVisualizer = () => {
     }, [send]);
     const reheat = useCallback(() => send({ type: 'reheat' }), [send]);
 
+    /*
+        GROUPING
+    */
+    const picksRef = useRef(picks);
+    useEffect(() => {
+        picksRef.current = picks;
+    }, [picks]);
+
+    /** Picked groups; or, with nothing picked, the focused node if it's a group */
+    const ungroupTargets = (p: Picks, focused: SelectedNode | null): readonly string[] =>
+        p.nodes.length + p.edges.length > 0 ? p.groups : focused?.group ? [focused.id] : [];
+    const selectedRef = useRef(selected);
+    useEffect(() => {
+        selectedRef.current = selected;
+    }, [selected]);
+
+    /** Restart a paused layout so it settles the new structure (it stops by itself) */
+    const settle = useCallback(() => {
+        if (modeRef.current === 'idle') send({ type: 'run', mode: 'running' });
+    }, [send]);
+
+    const groupPicked = useCallback(() => {
+        const { nodes, edges } = picksRef.current;
+        if (nodes.length + edges.length === 0) return;
+        send({ type: 'group', nodes, edges });
+        settle();
+    }, [send, settle]);
+
+    const ungroupPicked = useCallback(() => {
+        const ids = ungroupTargets(picksRef.current, selectedRef.current);
+        if (ids.length === 0) return;
+        send({ type: 'ungroup', ids });
+        settle();
+    }, [send, settle]);
+
+    const clearPicks = useCallback(() => {
+        viewRef.current?.setPicked([], []);
+        setPicks(noPicks);
+    }, []);
+
+    const restoreGroundTruth = useCallback(() => {
+        send({ type: 'flatten' });
+        settle();
+    }, [send, settle]);
+
     const updateLayout = useCallback(
         (patch: Partial<LayoutParams>) => setLayoutParams((p) => ({ ...p, ...patch })),
         []
@@ -786,6 +898,12 @@ const GraphVisualizer = () => {
                 if (!isControl || e.key === ' ' || e.key.startsWith('Arrow')) return;
             }
 
+            // Shift+G groups (plain G resets to the grid)
+            if (e.shiftKey && e.key.toLowerCase() === 'g') {
+                e.preventDefault();
+                groupPicked();
+                return;
+            }
             const actions: Record<string, () => void> = {
                 ' ': toggleAutoRun,
                 c: toggleContinuous,
@@ -799,6 +917,8 @@ const GraphVisualizer = () => {
                 p: () => setPanelOpen((o) => !o),
                 '[': () => setSpeed((v) => stepSpeed(v, -1)),
                 ']': () => setSpeed((v) => stepSpeed(v, 1)),
+                u: ungroupPicked,
+                Escape: clearPicks,
             };
             const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
             if (action) {
@@ -809,7 +929,11 @@ const GraphVisualizer = () => {
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    }, [toggleAutoRun, toggleContinuous, stepOnce, solve, kick, fit, resetToGrid, shuffle, reheat]);
+    }, [toggleAutoRun, toggleContinuous, stepOnce, solve, kick, fit, resetToGrid, shuffle, reheat, groupPicked, ungroupPicked, clearPicks]);
+
+    // What the grouping bar offers
+    const focusedGroup = picks.nodes.length + picks.edges.length === 0 && selected?.group ? selected.group : null;
+    const ungroupable = ungroupTargets(picks, selected).length;
 
     return (
         <Stage>
@@ -858,6 +982,7 @@ const GraphVisualizer = () => {
                 <span><Kbd>S</Kbd> step</span>
                 <span><Kbd>Enter</Kbd> solve</span>
                 <span><Kbd>K</Kbd> kick</span>
+                <span><Kbd>⇧</Kbd> drag select</span>
                 <span><Kbd>[</Kbd> <Kbd>]</Kbd> speed</span>
                 <span><Kbd>H</Kbd> reheat</span>
                 <span><Kbd>F</Kbd> fit</span>
@@ -872,6 +997,19 @@ const GraphVisualizer = () => {
                 selected={selected}
                 metrics={metricRecords}
                 metricsLive={metricSettings.live}
+            />
+
+            <GroupBar
+                pickedNodes={picks.nodes.length}
+                pickedEdges={picks.edges.length}
+                groupSize={picks.size}
+                ungroupable={ungroupable}
+                focusedGroup={focusedGroup}
+                grouping={{ ...grouping, visible: counts.nodes }}
+                onGroup={groupPicked}
+                onUngroup={ungroupPicked}
+                onClear={clearPicks}
+                onRestore={restoreGroundTruth}
             />
 
             <Dock role="toolbar" aria-label="Playback">

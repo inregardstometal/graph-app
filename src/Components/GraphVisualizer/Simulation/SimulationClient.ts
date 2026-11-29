@@ -48,10 +48,23 @@ export class MainThreadClient extends BaseClient {
     readonly transport = 'main' as const;
     private readonly host: SimulationHost;
     private disposed = false;
+    /** The structure the UI has been told about; positions of a newer one wait until it has */
+    private delivered = -1;
 
     constructor() {
         super();
-        this.host = new SimulationHost('main', { post: (event) => queueMicrotask(() => !this.disposed && this.emit(event)) }, MAIN_THREAD_TICK_BUDGET_MS);
+        this.host = new SimulationHost(
+            'main',
+            {
+                post: (event) =>
+                    queueMicrotask(() => {
+                        if (this.disposed) return;
+                        if (event.type === 'structure') this.delivered = event.structureVersion;
+                        this.emit(event);
+                    }),
+            },
+            MAIN_THREAD_TICK_BUDGET_MS
+        );
     }
 
     send(command: SimCommand): void {
@@ -60,7 +73,7 @@ export class MainThreadClient extends BaseClient {
 
     readPositions(target: Float64Array): PositionsRead | null {
         const { core } = this.host;
-        if (!core.loaded || target.length !== core.nodeCount * 2) return null;
+        if (!core.loaded || core.structureVersion !== this.delivered || target.length !== core.nodeCount * 2) return null;
         core.writePositions(target);
         return { version: core.version, snapVersion: core.snapVersion };
     }
@@ -90,7 +103,7 @@ export class WorkerClient extends BaseClient {
     }
 
     private receive(event: SimEvent) {
-        if (event.type === 'loaded') {
+        if (event.type === 'structure') {
             this.shared = event.shared ? new SharedPositions(event.shared) : null;
             this.latest = null;
         } else if (event.type === 'frame' && event.positions) {

@@ -1,4 +1,4 @@
-import type { MetricResult } from 'Graph';
+import type { CoarseningLevel, CoarseNodeKind, HierarchySpec, MetricResult, MultilevelOptions } from 'Graph';
 import type { LayoutParams } from '../params';
 import type { MetricSettings } from '../Panel/metricSchedule';
 import type { NodeColoring, NodeScores, PriorityCost } from '../Styling/nodeColoring';
@@ -29,6 +29,34 @@ export interface GraphSpec {
     readonly edges: readonly { readonly id: string; readonly source: number; readonly target: number }[];
 }
 
+/**
+ * The visible (possibly coarsened) graph, as the renderer draws it: node and
+ * edge order match the positions everywhere
+ */
+export interface ViewSpec {
+    readonly ids: readonly string[];
+    readonly nodes: readonly {
+        readonly kind: CoarseNodeKind;
+        readonly label: string;
+        /** Ground-truth nodes it stands for */
+        readonly leafCount: number;
+        /** Levels of grouping below it */
+        readonly height: number;
+    }[];
+    readonly edges: readonly {
+        readonly id: string;
+        readonly source: number;
+        readonly target: number;
+        /** Ground-truth edges it stands for */
+        readonly weight: number;
+        /** A stand-in for edges hidden by grouping */
+        readonly synthetic: boolean;
+    }[];
+}
+
+/** Why the visible graph changed */
+export type StructureReason = 'load' | 'group' | 'ungroup' | 'flatten' | 'coarsen';
+
 /** The dynamic node coloring the simulation should compute scores for */
 export interface ScoreRequest {
     readonly coloring: NodeColoring;
@@ -54,8 +82,13 @@ export type SimCommand =
           scores: ScoreRequest;
           /** Target iterations per second when running (not solving) */
           rate: number;
-          /** Start from these positions (x at 2i, y at 2i + 1) rather than a grid */
+          /**
+           * Start from these positions (x at 2i, y at 2i + 1, for the visible
+           * graph once `hierarchy` is applied) rather than a grid
+           */
           positions?: Float64Array;
+          /** Groups to restore over the ground truth `graph` */
+          hierarchy?: HierarchySpec;
       }
     | { type: 'params'; params: LayoutParams }
     | { type: 'metricSettings'; settings: MetricSettings }
@@ -72,7 +105,24 @@ export type SimCommand =
     | { type: 'drag'; index: number; x: number; y: number }
     | { type: 'release'; index: number }
     /** Compute these metrics now (all when omitted) */
-    | { type: 'computeMetrics'; ids?: readonly string[] };
+    | { type: 'computeMetrics'; ids?: readonly string[] }
+    /**
+     * Coalesce a selection into one compound node: the given visible nodes
+     * plus both ends of the given visible edges (by id, so a selection made
+     * against an older structure can't hit the wrong nodes)
+     */
+    | { type: 'group'; nodes: readonly string[]; edges: readonly string[]; label?: string }
+    /** Dissolve visible groups one level */
+    | { type: 'ungroup'; ids: readonly string[] }
+    /** Back to the ground-truth topology */
+    | { type: 'flatten' }
+    /** Run a registered coarsening algorithm, possibly over several levels */
+    | {
+          type: 'coarsen';
+          algorithm: string;
+          options?: Readonly<Record<string, unknown>>;
+          levels?: Partial<MultilevelOptions>;
+      };
 
 /** Small, frequent state for the HUD (positions travel separately) */
 export interface SimSnapshot {
@@ -115,9 +165,23 @@ export interface SimPerf {
 
 export type SimEvent =
     | {
-          type: 'loaded';
-          nodeCount: number;
-          /** Shared transport: positions are published here */
+          /**
+           * The visible graph changed (a load, or coarsening). Comes before any
+           * frame, metrics or scores for the new structure.
+           */
+          type: 'structure';
+          reason: StructureReason;
+          /** Increments with each structure; matches the core's structureVersion */
+          structureVersion: number;
+          graph: ViewSpec;
+          hierarchy: HierarchySpec;
+          /** Where the visible nodes start */
+          positions: Float64Array;
+          /** Groups this change created (to highlight them) */
+          created: readonly string[];
+          /** Coarsening: what each level did */
+          levels?: readonly CoarseningLevel[];
+          /** Shared transport: positions are published here from now on */
           shared?: SharedArrayBuffer;
       }
     | {

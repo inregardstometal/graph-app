@@ -105,6 +105,13 @@ export interface IterativeLayout {
     reheat(): void;
     /** Take node positions from another layout of the same graph */
     copyPositionsFrom(other: IterativeLayout): void;
+    /**
+     * Continue the cooling schedule of a layout of a different graph (e.g.
+     * the same graph before coarsening), so a layout whose positions were
+     * carried over settles gently instead of starting hot. Positions are not
+     * copied.
+     */
+    warmStartFrom(other: IterativeLayout): void;
 }
 
 /**
@@ -304,6 +311,9 @@ export abstract class BaseIterativeLayout extends GraphLayout implements Iterati
         this._initialized = true;
         this.wake();
     }
+
+    /** Nothing to carry over by default; layouts with cooling override this */
+    public warmStartFrom(_other: IterativeLayout): void {}
 
     /** Reset everything except positions. Subclasses extend this. */
     protected resetState(): void {

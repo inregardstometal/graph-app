@@ -34,6 +34,12 @@ export class SimulationHost {
     private lastPositionsAt = -Infinity;
     private lastSnapshot: SimSnapshot | null = null;
     private publishedVersion = -1;
+    private publishedStructure = 0;
+    /**
+     * While a command is handled, core events wait here, so they reach the UI
+     * after the structure they belong to
+     */
+    private held: SimEvent[] | null = null;
 
     private perfStart = performance.now();
     private publishMs = 0;
@@ -48,8 +54,8 @@ export class SimulationHost {
         tickBudgetMs: number
     ) {
         this.core = new SimulationCore({
-            metrics: (records) => this.port.post({ type: 'metrics', records }),
-            scores: (scores) => this.port.post({ type: 'scores', scores }),
+            metrics: (records) => this.emit({ type: 'metrics', records }),
+            scores: (scores) => this.emit({ type: 'scores', scores }),
         });
         this.loop = new SimulationLoop(
             {
@@ -61,15 +67,75 @@ export class SimulationHost {
         );
     }
 
+    private emit(event: SimEvent) {
+        if (this.held) this.held.push(event);
+        else this.port.post(event);
+    }
+
     handle(command: SimCommand): void {
+        this.held = [];
+        try {
+            this.apply(command);
+        } catch (error) {
+            this.held.push({ type: 'error', message: error instanceof Error ? error.message : String(error) });
+        } finally {
+            if (this.core.structureVersion !== this.publishedStructure) this.publishStructure();
+            const held = this.held;
+            this.held = null;
+            for (const event of held) this.port.post(event);
+        }
+        const { core } = this;
+        // Solving runs flat out; the other modes at the playback rate
+        const rate = core.mode === 'solving' ? Infinity : this.userRate;
+        if (this.loop.rate !== rate) this.loop.rate = rate;
+        if (core.mode !== 'idle') this.loop.wake();
+        // Reflect the command in the UI straight away
+        this.publish(true);
+    }
+
+    /** Hand the UI a new visible graph: its shape, starting positions, and where positions go from now on */
+    private publishStructure() {
+        const { core } = this;
+        this.publishedStructure = core.structureVersion;
+        this.shared = this.transport === 'shared' ? SharedPositions.create(core.nodeCount) : null;
+        this.publishedVersion = -1;
+        const positions = new Float64Array(core.nodeCount * 2);
+        core.writePositions(positions);
+        const change = core.lastChange;
+        this.port.post(
+            {
+                type: 'structure',
+                reason: change.reason,
+                structureVersion: core.structureVersion,
+                graph: core.viewSpec(),
+                hierarchy: core.hierarchySpec(),
+                positions,
+                created: change.created,
+                levels: change.levels,
+                shared: this.shared?.buffer,
+            },
+            [positions.buffer]
+        );
+    }
+
+    private apply(command: SimCommand): void {
         const { core } = this;
         switch (command.type) {
             case 'load':
-                core.load(command.graph, command.params, command.metrics, command.scores, command.positions);
                 this.userRate = command.rate;
-                this.shared = this.transport === 'shared' ? SharedPositions.create(core.nodeCount) : null;
-                this.publishedVersion = -1;
-                this.port.post({ type: 'loaded', nodeCount: core.nodeCount, shared: this.shared?.buffer });
+                core.load(command.graph, command.params, command.metrics, command.scores, command.positions, command.hierarchy);
+                break;
+            case 'group':
+                core.group(command.nodes, command.edges, command.label);
+                break;
+            case 'ungroup':
+                core.ungroup(command.ids);
+                break;
+            case 'flatten':
+                core.flatten();
+                break;
+            case 'coarsen':
+                core.coarsen(command.algorithm, command.options, command.levels);
                 break;
             case 'params':
                 core.setParams(command.params);
@@ -114,12 +180,6 @@ export class SimulationHost {
                 core.computeMetrics(command.ids);
                 break;
         }
-        // Solving runs flat out; the other modes at the playback rate
-        const rate = core.mode === 'solving' ? Infinity : this.userRate;
-        if (this.loop.rate !== rate) this.loop.rate = rate;
-        if (core.mode !== 'idle') this.loop.wake();
-        // Reflect the command in the UI straight away
-        this.publish(true);
     }
 
     /** Hand positions and state to the UI, as often as the transport warrants */

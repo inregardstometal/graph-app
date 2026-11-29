@@ -1,5 +1,6 @@
 import { ForceDirectedLayout } from "./ForceDirectedLayout";
 import { Graph } from "../../Graphs";
+import type { IterativeLayout } from "../IterativeLayout";
 import { Vec2D } from "../../../Utils";
 
 /**
@@ -156,6 +157,19 @@ export class FRLayout extends ForceDirectedLayout {
         this._step_size = other._step_size;
         this._progress = other._progress;
     }
+
+    /**
+     * Carry the step size over from another force-directed run, keeping some
+     * minimum so the changed part of the graph can still rearrange
+     */
+    public override warmStartFrom(other: IterativeLayout): void {
+        if (!(other instanceof FRLayout)) return;
+        this._step_size = Math.max(other._step_size, FRLayout.WARM_START_MIN_STEP * this._initStepSize);
+        this._progress = 0;
+    }
+
+    /** Smallest step a warm start keeps, as a share of the initial step */
+    static readonly WARM_START_MIN_STEP = 0.1;
 
     protected override resetState(): void {
         super.resetState();

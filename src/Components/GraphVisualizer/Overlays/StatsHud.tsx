@@ -28,6 +28,8 @@ export interface SelectedNode {
     y: number;
     /** The node's value for the current dynamic node coloring */
     signal?: { label: string; value: number };
+    /** Set when the node is a compound node */
+    group?: { label: string; leafCount: number; height: number };
 }
 
 const statusMeta: Record<SimStatus, { label: string; color: string }> = {
@@ -396,9 +398,16 @@ function StatsHudImpl({ stats, history, nodes, edges, selected, metrics, metrics
 
             {selected && (
                 <Selected>
-                    <span>
-                        Node <strong>{selected.id}</strong>
-                    </span>
+                    {selected.group ? (
+                        <span>
+                            Group <strong>{selected.group.label}</strong> · <strong>{selected.group.leafCount}</strong>{' '}
+                            nodes{selected.group.height > 1 ? `, ${selected.group.height} levels` : ''}
+                        </span>
+                    ) : (
+                        <span>
+                            Node <strong>{selected.id}</strong>
+                        </span>
+                    )}
                     <span>
                         degree <strong>{selected.degree}</strong>
                     </span>

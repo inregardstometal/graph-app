@@ -1,6 +1,7 @@
 import type cytoscape from 'cytoscape';
 import { colors } from '../../UI/theme';
 import type { DisplayParams } from '../params';
+import { pickColors } from '../Rendering/picking';
 
 /**
  * Build the cytoscape stylesheet for the current display settings.
@@ -67,6 +68,21 @@ export function buildStylesheet(
         },
         ...heatStyles,
         {
+            // Compound nodes: bigger with more nodes inside, a double ring, always labelled
+            selector: 'node[kind = "group"]',
+            style: {
+                // Linear over [1, 21]: exactly size × sizeScale
+                width: `mapData(sizeScale, 1, 21, ${size}, ${size * 21})`,
+                height: `mapData(sizeScale, 1, 21, ${size}, ${size * 21})`,
+                'border-width': Math.max(2, size / 5),
+                'border-style': 'double',
+                'border-color': pickColors.group,
+                'border-opacity': 0.9,
+                label: 'data(groupLabel)',
+            },
+        },
+        ...(byHeat ? [] : [{ selector: 'node[kind = "group"]', style: { 'background-color': pickColors.group } }]),
+        {
             // The region a Monte Carlo trial is perturbing
             selector: 'node.mc-region',
             style: {
@@ -77,7 +93,7 @@ export function buildStylesheet(
             },
         },
         {
-            selector: 'node:selected, node:grabbed',
+            selector: 'node.focused, node:grabbed',
             style: {
                 'border-width': Math.max(2, size / 6),
                 'border-opacity': 1,
@@ -101,12 +117,41 @@ export function buildStylesheet(
             },
         },
         {
+            // Stand-ins for edges hidden inside groups: dashed, thicker with more edges behind them
+            selector: 'edge[?synthetic]',
+            style: {
+                'line-color': pickColors.synthetic,
+                'line-style': 'dashed',
+                width: `mapData(weightScale, 1, 21, ${Math.max(0.75, size / 12)}, ${Math.max(0.75, size / 12) * 21})`,
+                opacity: Math.min(1, display.edgeOpacity * 1.5),
+            },
+        },
+        {
             selector: 'edge.highlight',
             style: {
                 'line-color': colors.accent2,
                 opacity: 0.95,
                 width: Math.max(1.5, size / 7),
                 'z-index': 5,
+            },
+        },
+        {
+            selector: 'node.picked',
+            style: {
+                'underlay-color': pickColors.edge,
+                'underlay-opacity': 0.5,
+                'underlay-padding': Math.max(5, size * 0.5),
+                'underlay-shape': 'ellipse',
+                'z-index': 9,
+            },
+        },
+        {
+            selector: 'edge.picked',
+            style: {
+                'line-color': pickColors.edge,
+                opacity: 1,
+                width: Math.max(2, size / 6),
+                'z-index': 8,
             },
         },
         {

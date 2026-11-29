@@ -4,6 +4,7 @@ import { sdfCircle, type FragmentLayer } from 'sigma/rendering';
 import { colors } from '../../UI/theme';
 import type { DisplayParams } from '../params';
 import type { GraphView, RendererKind, ScreenRect, ViewEvents, ViewGraph } from './GraphView';
+import { groupRadiusScale, pickColors } from './picking';
 
 /** Graph attribute value meaning "use the static color" rather than the heat ramp */
 const STATIC = -2;
@@ -58,12 +59,29 @@ interface NodeAttributes {
     degree: number;
     color: string;
     heat: number;
+    /** A compound node standing for `leafCount` ground-truth nodes */
+    group: boolean;
+    leafCount: number;
+}
+
+interface EdgeAttributes {
+    /** A stand-in for `weight` ground-truth edges hidden by grouping */
+    synthetic: boolean;
+    weight: number;
 }
 
 interface NodeState {
     inRegion: boolean;
     isSelected: boolean;
+    isPicked: boolean;
 }
+
+interface EdgeState {
+    isPicked: boolean;
+}
+
+type NodeStyleState = NodeState & { isDragged: boolean; isHighlighted: boolean };
+type EdgeStyleState = EdgeState & { isHighlighted: boolean };
 
 /**
  * Sigma.js (v4) renderer: nodes and edges are instanced WebGL 2 draws, with
@@ -74,15 +92,22 @@ interface NodeState {
  */
 export class SigmaView implements GraphView {
     readonly kind: RendererKind = 'sigma';
-    private readonly graph = new Graph<NodeAttributes>({ type: 'undirected', multi: true, allowSelfLoops: true });
-    private readonly sigma: Sigma<NodeAttributes>;
+    private readonly graph = new Graph<NodeAttributes, EdgeAttributes>({ type: 'undirected', multi: true, allowSelfLoops: true });
+    private readonly sigma: Sigma<NodeAttributes, EdgeAttributes>;
     private ids: readonly string[] = [];
     private indexById = new Map<string, number>();
+    private edgeIds: readonly string[] = [];
+    private edgeIndexById = new Map<string, number>();
     private degreeRange: [number, number] = [0, 0];
     private display: DisplayParams;
     private dragged: number | null = null;
     private selected: string | null = null;
     private heatOn = false;
+    private readonly pickedNodes = new Set<string>();
+    private readonly pickedEdges = new Set<string>();
+    /** Shift-drag selection box, in viewport pixels */
+    private box: { x0: number; y0: number; x1: number; y1: number } | null = null;
+    private readonly boxElement: HTMLDivElement;
 
     constructor(
         container: HTMLElement,
@@ -100,7 +125,8 @@ export class SigmaView implements GraphView {
                     layers: [heatLayer()],
                 },
             },
-            customNodeState: { inRegion: false, isSelected: false },
+            customNodeState: { inRegion: false, isSelected: false, isPicked: false },
+            customEdgeState: { isPicked: false },
             styles: {
                 nodes: {
                     x: { attribute: 'x' },
@@ -110,32 +136,50 @@ export class SigmaView implements GraphView {
                     // Sizes are radii in graph units, like cytoscape's diameters
                     size: (a: NodeAttributes) => {
                         const r = this.display.nodeSize / 2;
+                        if (a.group) return r * groupRadiusScale(a.leafCount);
                         // Hot nodes grow so hot spots stand out zoomed out
                         return this.heatOn && a.heat >= 0 ? r * (0.7 + 0.9 * a.heat) : r;
                     },
-                    opacity: (_a: NodeAttributes, s: NodeState & { isHighlighted: boolean }, g: { hasHighlighted: boolean }) =>
+                    opacity: (_a: NodeAttributes, s: NodeStyleState, g: { hasHighlighted: boolean }) =>
                         g.hasHighlighted && !s.isHighlighted ? 0.25 : 1,
-                    label: (a: NodeAttributes) => (this.display.showLabels ? a.label : ''),
+                    // Groups are always labelled with how many nodes they hold
+                    label: (a: NodeAttributes) =>
+                        a.group ? `${a.label} · ${a.leafCount}` : this.display.showLabels ? a.label : '',
                     labelColor: colors.muted,
-                    labelVisibility: () => (this.display.showLabels ? 'auto' : 'hidden'),
-                    backdropVisibility: (_a: NodeAttributes, s: NodeState & { isDragged: boolean }) =>
-                        s.isSelected || s.inRegion || s.isDragged ? 'visible' : 'hidden',
-                    backdropColor: (_a: NodeAttributes, s: NodeState) =>
-                        s.isSelected ? 'rgba(208, 124, 255, 0.45)' : 'rgba(255, 179, 71, 0.6)',
-                    backdropPadding: () => Math.max(3, this.display.nodeSize * 0.35),
+                    labelVisibility: (a: NodeAttributes) => (a.group ? 'visible' : this.display.showLabels ? 'auto' : 'hidden'),
+                    backdropVisibility: (a: NodeAttributes, s: NodeStyleState) =>
+                        s.isSelected || s.isPicked || s.inRegion || s.isDragged || a.group ? 'visible' : 'hidden',
+                    backdropColor: (_a: NodeAttributes, s: NodeStyleState) =>
+                        s.isSelected
+                            ? 'rgba(208, 124, 255, 0.45)'
+                            : s.isPicked
+                              ? pickColors.backdrop
+                              : s.inRegion || s.isDragged
+                                ? 'rgba(255, 179, 71, 0.6)'
+                                : pickColors.groupRing,
+                    backdropPadding: (_a: NodeAttributes, s: NodeStyleState) =>
+                        Math.max(3, this.display.nodeSize * (s.isPicked ? 0.5 : 0.35)),
                     backdropArea: 'node',
-                    zIndex: (_a: NodeAttributes, s: NodeState) => (s.isSelected ? 2 : s.inRegion ? 1 : 0),
+                    zIndex: (_a: NodeAttributes, s: NodeStyleState) => (s.isSelected ? 3 : s.isPicked ? 2 : s.inRegion ? 1 : 0),
                 },
                 edges: {
-                    color: (_a, s: { isHighlighted: boolean }) => (s.isHighlighted ? colors.accent2 : colors.edge),
-                    size: (_a, s: { isHighlighted: boolean }) =>
-                        Math.max(0.75, this.display.nodeSize / (s.isHighlighted ? 7 : 12)),
-                    opacity: (_a, s: { isHighlighted: boolean }, g: { hasHighlighted: boolean }) =>
-                        g.hasHighlighted
-                            ? s.isHighlighted
-                                ? 0.95
-                                : Math.min(this.display.edgeOpacity, 0.06)
-                            : this.display.edgeOpacity,
+                    color: (a: EdgeAttributes, s: EdgeStyleState) =>
+                        s.isPicked ? pickColors.edge : s.isHighlighted ? colors.accent2 : a.synthetic ? pickColors.synthetic : colors.edge,
+                    // Stand-in edges thicken with the number of edges they replace
+                    size: (a: EdgeAttributes, s: EdgeStyleState) => {
+                        const base = Math.max(0.75, this.display.nodeSize / (s.isHighlighted || s.isPicked ? 7 : 12));
+                        return a.synthetic ? base * (1 + Math.log2(a.weight)) : base;
+                    },
+                    opacity: (a: EdgeAttributes, s: EdgeStyleState, g: { hasHighlighted: boolean }) =>
+                        s.isPicked
+                            ? 1
+                            : g.hasHighlighted
+                              ? s.isHighlighted
+                                  ? 0.95
+                                  : Math.min(this.display.edgeOpacity, 0.06)
+                              : a.synthetic
+                                ? Math.min(1, this.display.edgeOpacity * 1.5)
+                                : this.display.edgeOpacity,
                 },
             },
             settings: {
@@ -145,11 +189,25 @@ export class SigmaView implements GraphView {
                 // default grows them more slowly than the zoom)
                 zoomToSizeRatioFunction: (ratio: number) => ratio,
                 enableNodeDrag: true,
-                renderLabels: display.showLabels,
+                // Edges can be shift-clicked into a group selection
+                enableEdgeEvents: true,
+                renderLabels: true,
                 hideEdgesOnMove: false,
                 stagePadding: 0,
             },
         } as never);
+
+        this.boxElement = document.createElement('div');
+        Object.assign(this.boxElement.style, {
+            position: 'absolute',
+            display: 'none',
+            pointerEvents: 'none',
+            border: `1px dashed ${pickColors.edge}`,
+            background: pickColors.boxFill,
+            borderRadius: '3px',
+            zIndex: '2',
+        });
+        container.appendChild(this.boxElement);
         this.bindEvents();
     }
 
@@ -172,9 +230,116 @@ export class SigmaView implements GraphView {
             this.dragged = null;
             if (i !== undefined) events.onDragEnd(i);
         });
-        sigma.on('clickNode', ({ node }) => this.select(node === this.selected ? null : node));
-        sigma.on('clickStage', () => this.select(null));
+        sigma.on('clickNode', ({ node, event }) => {
+            if (event.original.shiftKey) this.togglePicked('node', node);
+            else this.select(node === this.selected ? null : node);
+        });
+        sigma.on('clickEdge', ({ edge, event }) => {
+            if (event.original.shiftKey) this.togglePicked('edge', edge);
+        });
+        sigma.on('clickStage', ({ event }) => {
+            if (!event.original.shiftKey) this.select(null);
+        });
+        // Sigma reports a second click in quick succession as a double click
+        // (and zooms). With shift held, it's one more pick: shift-clicking
+        // several items quickly, or right after a box, must not be lost.
+        sigma.on('doubleClickNode', ({ node, event, preventSigmaDefault }) => {
+            if (!event.original.shiftKey) return;
+            preventSigmaDefault();
+            this.togglePicked('node', node);
+        });
+        sigma.on('doubleClickEdge', ({ edge, event, preventSigmaDefault }) => {
+            if (!event.original.shiftKey) return;
+            preventSigmaDefault();
+            this.togglePicked('edge', edge);
+        });
+        sigma.on('doubleClickStage', ({ event, preventSigmaDefault }) => {
+            if (event.original.shiftKey) preventSigmaDefault();
+        });
         sigma.on('resize', () => events.onResize());
+
+        // Shift-drag on the stage draws a selection box instead of panning
+        sigma.on('downStage', ({ event }) => {
+            if (!event.original.shiftKey) return;
+            this.box = { x0: event.x, y0: event.y, x1: event.x, y1: event.y };
+            this.drawBox();
+        });
+        sigma.on('moveBody', ({ event, preventSigmaDefault }) => {
+            if (!this.box) return;
+            preventSigmaDefault();
+            this.box.x1 = event.x;
+            this.box.y1 = event.y;
+            this.drawBox();
+        });
+        sigma.getMouseCaptor().on('mouseup', () => this.finishBox());
+    }
+
+    private drawBox() {
+        const { box, boxElement } = this;
+        if (!box) {
+            boxElement.style.display = 'none';
+            return;
+        }
+        Object.assign(boxElement.style, {
+            display: 'block',
+            left: `${Math.min(box.x0, box.x1)}px`,
+            top: `${Math.min(box.y0, box.y1)}px`,
+            width: `${Math.abs(box.x1 - box.x0)}px`,
+            height: `${Math.abs(box.y1 - box.y0)}px`,
+        });
+    }
+
+    private finishBox() {
+        const box = this.box;
+        if (!box) return;
+        this.box = null;
+        this.drawBox();
+        const [x1, x2] = [Math.min(box.x0, box.x1), Math.max(box.x0, box.x1)];
+        const [y1, y2] = [Math.min(box.y0, box.y1), Math.max(box.y0, box.y1)];
+        // A shift-click on the stage, not a drag
+        if (x2 - x1 < 3 && y2 - y1 < 3) return;
+        const inside: string[] = [];
+        this.graph.forEachNode((node, { x, y }) => {
+            const p = this.sigma.graphToViewport({ x, y });
+            if (p.x >= x1 && p.x <= x2 && p.y >= y1 && p.y <= y2) inside.push(node);
+        });
+        if (inside.length === 0) return;
+        for (const node of inside) this.pickedNodes.add(node);
+        this.sigma.setNodesState(inside, { isPicked: true } as never);
+        this.reportPicks();
+    }
+
+    private togglePicked(kind: 'node' | 'edge', key: string) {
+        if (kind === 'node') {
+            const on = !this.pickedNodes.has(key);
+            if (on) this.pickedNodes.add(key);
+            else this.pickedNodes.delete(key);
+            this.sigma.setNodeState(key, { isPicked: on } as never);
+        } else {
+            const on = !this.pickedEdges.has(key);
+            if (on) this.pickedEdges.add(key);
+            else this.pickedEdges.delete(key);
+            this.sigma.setEdgeState(key, { isPicked: on } as never);
+        }
+        this.reportPicks();
+    }
+
+    private reportPicks() {
+        const nodes = [...this.pickedNodes].map((id) => this.indexById.get(id)).filter((i): i is number => i !== undefined);
+        const edges = [...this.pickedEdges].map((id) => this.edgeIndexById.get(id)).filter((i): i is number => i !== undefined);
+        this.events.onPickChange(nodes, edges);
+    }
+
+    setPicked(nodes: readonly number[], edges: readonly number[]): void {
+        const { sigma, graph, edgeIds } = this;
+        if (this.pickedNodes.size) sigma.setNodesState([...this.pickedNodes].filter((n) => graph.hasNode(n)), { isPicked: false } as never);
+        if (this.pickedEdges.size) sigma.setEdgesState([...this.pickedEdges].filter((e) => graph.hasEdge(e)), { isPicked: false } as never);
+        this.pickedNodes.clear();
+        this.pickedEdges.clear();
+        for (const i of nodes) if (this.ids[i] !== undefined) this.pickedNodes.add(this.ids[i]);
+        for (const i of edges) if (edgeIds[i] !== undefined) this.pickedEdges.add(edgeIds[i]);
+        if (this.pickedNodes.size) sigma.setNodesState([...this.pickedNodes], { isPicked: true } as never);
+        if (this.pickedEdges.size) sigma.setEdgesState([...this.pickedEdges], { isPicked: true } as never);
     }
 
     /** Highlight a node's closed neighbourhood; everything else fades */
@@ -182,13 +347,13 @@ export class SigmaView implements GraphView {
         const { sigma, graph } = this;
         if (this.selected) {
             sigma.setNodesState(graph.nodes(), { isHighlighted: false, isSelected: false } as never);
-            sigma.setEdgesState(graph.edges(), { isHighlighted: false });
+            sigma.setEdgesState(graph.edges(), { isHighlighted: false } as never);
         }
         this.selected = node;
         if (node) {
             sigma.setNodesState([node, ...graph.neighbors(node)], { isHighlighted: true } as never);
             sigma.setNodeState(node, { isSelected: true } as never);
-            sigma.setEdgesState(graph.edges(node), { isHighlighted: true });
+            sigma.setEdgesState(graph.edges(node), { isHighlighted: true } as never);
         }
         this.events.onSelect(node === null ? null : (this.indexById.get(node) ?? null));
     }
@@ -201,28 +366,42 @@ export class SigmaView implements GraphView {
         const { degrees } = view;
         this.degreeRange = degrees.length ? [Math.min(...degrees), Math.max(...degrees)] : [0, 0];
         view.ids.forEach((id, i) => {
+            const meta = view.nodes?.[i];
+            const group = meta?.kind === 'group';
             graph.addNode(id, {
                 x: view.positions[2 * i],
                 y: view.positions[2 * i + 1],
-                label: id,
+                label: meta?.label ?? id,
                 degree: degrees[i],
-                color: this.staticColor(degrees[i]),
+                color: this.staticColor(degrees[i], group),
                 heat: STATIC,
+                group,
+                leafCount: meta?.leafCount ?? 1,
             });
         });
         for (const edge of view.edges) {
-            graph.addEdgeWithKey(edge.id, view.ids[edge.source], view.ids[edge.target]);
+            graph.addEdgeWithKey(edge.id, view.ids[edge.source], view.ids[edge.target], {
+                synthetic: edge.synthetic ?? false,
+                weight: edge.weight ?? 1,
+            });
         }
         this.ids = view.ids;
         this.indexById = new Map(view.ids.map((id, i) => [id, i]));
+        this.edgeIds = view.edges.map((e) => e.id);
+        this.edgeIndexById = new Map(view.edges.map((e, i) => [e.id, i]));
         this.dragged = null;
         this.selected = null;
         this.heatOn = false;
+        this.pickedNodes.clear();
+        this.pickedEdges.clear();
+        this.box = null;
+        this.drawBox();
         // Index the new nodes now: later position updates assume they exist
         this.sigma.refresh();
     }
 
-    private staticColor(degree: number): string {
+    private staticColor(degree: number, group: boolean): string {
+        if (group) return pickColors.group;
         const [lo, hi] = this.degreeRange;
         if (this.display.colorBy !== 'degree' || hi <= lo) return colors.accent;
         return mixHex(colors.nodeLow, colors.nodeHigh, (degree - lo) / (hi - lo));
@@ -255,12 +434,11 @@ export class SigmaView implements GraphView {
         this.display = display;
         this.graph.updateEachNodeAttributes(
             (_key, attributes) => {
-                attributes.color = this.staticColor(attributes.degree);
+                attributes.color = this.staticColor(attributes.degree, attributes.group);
                 return attributes;
             },
             { attributes: ['color'] }
         );
-        this.sigma.setSetting('renderLabels', display.showLabels);
         this.sigma.refresh();
     }
 
@@ -338,6 +516,7 @@ export class SigmaView implements GraphView {
 
     destroy(): void {
         this.sigma.kill();
+        this.boxElement.remove();
     }
 
     /** For debugging in the console */

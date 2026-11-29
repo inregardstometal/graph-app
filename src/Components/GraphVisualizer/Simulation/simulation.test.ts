@@ -1,4 +1,5 @@
 import { GraphGen } from 'Graph';
+import { BaseCoarsening, defaultCoarseningOptions, registerCoarseningAlgorithm, type CoarseningInput } from 'Graph';
 import { defaultLayoutParams, type LayoutParams } from '../params';
 import { defaultMetricSettings, type MetricSettings } from '../Panel/metricSchedule';
 import { SimulationCore, type CoreListener } from './SimulationCore';
@@ -232,18 +233,18 @@ describe('SimulationHost', () => {
         load(h);
         const frame = events.find((e) => e.type === 'frame');
         expect(frame?.type === 'frame' && frame.positions?.length).toBe(50);
-        expect(events.find((e) => e.type === 'loaded')).toMatchObject({ nodeCount: 25, shared: undefined });
+        expect(events.find((e) => e.type === 'structure')).toMatchObject({ reason: 'load', shared: undefined });
         h.dispose();
     });
 
     it('shared transport: positions go to shared memory, frames carry only state', () => {
         const { h, events } = host('shared');
         load(h);
-        const loaded = events.find((e) => e.type === 'loaded');
-        expect(loaded?.type === 'loaded' && loaded.shared).toBeInstanceOf(SharedArrayBuffer);
+        const loaded = events.find((e) => e.type === 'structure');
+        expect(loaded?.type === 'structure' && loaded.shared).toBeInstanceOf(SharedArrayBuffer);
         const frames = events.filter((e) => e.type === 'frame');
         expect(frames.every((f) => f.type === 'frame' && !f.positions)).toBe(true);
-        const reader = new SharedPositions((loaded as { shared: SharedArrayBuffer }).shared);
+        const reader = new SharedPositions((loaded as unknown as { shared: SharedArrayBuffer }).shared);
         const out = new Float64Array(50);
         expect(reader.read(out)?.version).toBe(h.core.version);
         h.dispose();
@@ -273,6 +274,147 @@ describe('SimulationHost', () => {
             expect(perf.perf.msPerIteration).toBeGreaterThan(0);
             expect(perf.perf.transport).toBe('shared');
         }
+        h.dispose();
+    });
+});
+
+describe('coarsening in the simulation', () => {
+    const loadCore = () => {
+        const { listener, metrics } = recorder();
+        const core = new SimulationCore(listener);
+        core.load(specOf(GraphGen.grid(3, 3)), params, quietMetrics, degree);
+        return { core, metrics };
+    };
+    const ids = (core: SimulationCore) => core.viewSpec().ids;
+
+    it('groups a selection into one node at its centre, with stand-in edges', () => {
+        const { core } = loadCore();
+        const before = new Float64Array(18);
+        core.writePositions(before);
+        const [a, b] = ids(core);
+        const version = core.structureVersion;
+        core.group([a, b], []);
+        expect(core.structureVersion).toBe(version + 1);
+        const view = core.viewSpec();
+        expect(view.ids).toHaveLength(8);
+        const g = core.lastChange.created[0];
+        const i = view.ids.indexOf(g);
+        expect(view.nodes[i]).toMatchObject({ kind: 'group', leafCount: 2, height: 1 });
+        expect(view.edges.some((e) => e.synthetic)).toBe(true);
+        const after = new Float64Array(16);
+        core.writePositions(after);
+        expect(after[2 * i]).toBeCloseTo((before[0] + before[2]) / 2);
+        expect(after[2 * i + 1]).toBeCloseTo((before[1] + before[3]) / 2);
+    });
+
+    it('takes both ends of selected edges, and ignores selections that no longer exist', () => {
+        const { core } = loadCore();
+        const edge = core.viewSpec().edges[0];
+        core.group([], [edge.id]);
+        expect(core.viewSpec().ids).toHaveLength(8);
+        const version = core.structureVersion;
+        core.group(['nope', 'gone'], []);
+        expect(core.structureVersion).toBe(version);
+    });
+
+    it('nests, ungroups, and flattens back to the ground truth', () => {
+        const { core } = loadCore();
+        const truth = core.viewSpec();
+        const [a, b, c] = ids(core);
+        core.group([a, b], []);
+        const inner = core.lastChange.created[0];
+        core.group([inner, c], []);
+        const outer = core.lastChange.created[0];
+        expect(core.hierarchySpec().groups).toHaveLength(2);
+        expect(core.viewSpec().nodes[core.viewSpec().ids.indexOf(outer)].height).toBe(2);
+
+        core.ungroup([outer]);
+        expect(ids(core)).toContain(inner);
+        core.flatten();
+        expect(core.viewSpec()).toEqual(truth);
+        expect(core.lastChange.reason).toBe('flatten');
+    });
+
+    it('keeps running through a regroup', () => {
+        const { core } = loadCore();
+        core.run('continuous');
+        core.advance(5, Infinity);
+        const [a, b] = ids(core);
+        core.group([a, b], []);
+        expect(core.mode).toBe('continuous');
+        expect(core.advance(5, Infinity)).toBe(5);
+    });
+
+    it('restores groups and positions on load (e.g. switching transport)', () => {
+        const { core } = loadCore();
+        const [a, b] = ids(core);
+        core.group([a, b], []);
+        const positions = new Float64Array(16);
+        core.writePositions(positions);
+        const copy = new SimulationCore(recorder().listener);
+        copy.load(specOf(GraphGen.grid(3, 3)), params, quietMetrics, degree, positions, core.hierarchySpec());
+        expect(copy.viewSpec()).toEqual(core.viewSpec());
+        const out = new Float64Array(16);
+        copy.writePositions(out);
+        expect(Array.from(out)).toEqual(Array.from(positions));
+    });
+
+    it('runs registered coarsening algorithms by id, over several levels', () => {
+        class Halves extends BaseCoarsening {
+            readonly id = 'test-halves';
+            readonly label = 'Halves';
+            readonly description = '';
+            readonly relativeCost = 1;
+            readonly defaults = defaultCoarseningOptions;
+            protected partition({ graph }: CoarseningInput) {
+                return graph.nodes.map((_, i) => i >> 1);
+            }
+        }
+        registerCoarseningAlgorithm(new Halves());
+        const { core } = loadCore();
+        core.coarsen('test-halves', undefined, { maxLevels: 2 });
+        // 9 → 5 → 3
+        expect(ids(core)).toHaveLength(3);
+        expect(core.lastChange.levels?.map((l) => l.nodesAfter)).toEqual([5, 3]);
+        expect(() => core.coarsen('no-such-algorithm')).toThrow(/Unknown coarsening/);
+    });
+});
+
+describe('SimulationHost structure events', () => {
+    const shared = () => {
+        const events: SimEvent[] = [];
+        const h = new SimulationHost('shared', { post: (e) => events.push(e) }, 50);
+        h.handle({ type: 'load', graph: specOf(), params, metrics: quietMetrics, scores: { coloring: 'squeeze', priorityCost: 'crossings' }, rate: 1e6 });
+        return { h, events };
+    };
+
+    it('sends the new structure, with a new shared buffer, before anything computed on it', () => {
+        const { h, events } = shared();
+        const first = events.find((e) => e.type === 'structure');
+        events.length = 0;
+        const [a, b, c] = h.core.viewSpec().ids;
+        h.handle({ type: 'group', nodes: [a, b, c], edges: [] });
+        const types = events.map((e) => e.type);
+        expect(types.indexOf('structure')).toBeLessThan(types.indexOf('scores'));
+        const structure = events.find((e) => e.type === 'structure');
+        if (structure?.type !== 'structure' || first?.type !== 'structure') throw new Error('expected structure events');
+        expect(structure.reason).toBe('group');
+        expect(structure.graph.ids).toHaveLength(23);
+        expect(structure.positions).toHaveLength(46);
+        expect(structure.shared).not.toBe(first.shared);
+        expect(new SharedPositions(structure.shared!).nodeCount).toBe(23);
+        // Scores are for the new graph
+        const scores = events.find((e) => e.type === 'scores');
+        expect(scores?.type === 'scores' && scores.scores?.heat).toHaveLength(23);
+        h.dispose();
+    });
+
+    it('reports a failed command as an error event instead of throwing', () => {
+        const { h, events } = shared();
+        events.length = 0;
+        h.handle({ type: 'coarsen', algorithm: 'no-such-algorithm' });
+        expect(events.find((e) => e.type === 'error')).toMatchObject({ message: expect.stringMatching(/Unknown/) });
+        expect(events.some((e) => e.type === 'structure')).toBe(false);
         h.dispose();
     });
 });

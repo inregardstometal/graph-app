@@ -3,13 +3,35 @@ import type { DisplayParams } from '../params';
 /** Available renderers */
 export type RendererKind = 'sigma' | 'cytoscape' | 'cytoscape-webgl';
 
+/** What kind of node, for drawing compound (grouped) nodes differently */
+export interface ViewNode {
+    readonly kind: 'node' | 'group';
+    readonly label: string;
+    /** Ground-truth nodes it stands for (1 for a plain node) */
+    readonly leafCount: number;
+    /** Levels of grouping below it (0 for a plain node) */
+    readonly height?: number;
+}
+
+export interface ViewEdge {
+    readonly id: string;
+    readonly source: number;
+    readonly target: number;
+    /** Ground-truth edges it stands for (1 when omitted) */
+    readonly weight?: number;
+    /** A stand-in for edges hidden inside groups */
+    readonly synthetic?: boolean;
+}
+
 /** A graph as the renderer sees it: nodes by index, in layout order */
 export interface ViewGraph {
     readonly ids: readonly string[];
-    readonly edges: readonly { readonly id: string; readonly source: number; readonly target: number }[];
+    readonly edges: readonly ViewEdge[];
     readonly degrees: readonly number[];
     /** Initial positions: x of node i at 2i, y at 2i + 1 */
     readonly positions: Float64Array;
+    /** Per-node kind and size; all plain nodes when omitted */
+    readonly nodes?: readonly ViewNode[];
 }
 
 /** What the renderer reports back */
@@ -20,6 +42,11 @@ export interface ViewEvents {
     onDragEnd(index: number): void;
     /** A node was selected, or the selection cleared (null) */
     onSelect(index: number | null): void;
+    /**
+     * The picked set changed: nodes and edges gathered for grouping, by
+     * shift-click (toggle) or shift-drag (box) on the stage
+     */
+    onPickChange(nodes: readonly number[], edges: readonly number[]): void;
     onResize(): void;
 }
 
@@ -34,7 +61,8 @@ export interface ScreenRect {
 /**
  * Draws a graph whose positions come from elsewhere (the layout), and
  * handles the interaction that is a renderer's business: pan, zoom, picking,
- * dragging and selection highlighting.
+ * dragging, selection highlighting, and gathering nodes and edges to group
+ * (shift-click toggles one, shift-drag on the stage boxes several).
  *
  * Everything the visualizer needs goes through here, so renderers can be
  * swapped (and compared) without touching the simulation code.
@@ -61,6 +89,8 @@ export interface GraphView {
     setHeat(heat: Float64Array | null): void;
     /** Outline these nodes (the region a Monte Carlo trial is perturbing) */
     setRegion(indices: readonly number[]): void;
+    /** Replace the picked nodes and edges (e.g. clear them after grouping); doesn't report back */
+    setPicked(nodes: readonly number[], edges: readonly number[]): void;
 
     /** Zoom and pan so every node fits in the given part of the screen */
     fit(area: ScreenRect, maxZoom: number): void;
