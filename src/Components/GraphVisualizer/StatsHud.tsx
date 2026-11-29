@@ -22,6 +22,8 @@ export interface SelectedNode {
     degree: number;
     x: number;
     y: number;
+    /** The node's value for the current dynamic node coloring */
+    signal?: { label: string; value: number };
 }
 
 const statusMeta: Record<SimStatus, { label: string; color: string }> = {
@@ -160,15 +162,24 @@ const Selected = styled.div`
     font-size: 12px;
     color: ${colors.muted};
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
-    gap: 8px;
+    gap: 4px 8px;
 
     strong {
         color: ${colors.text};
         font-family: ${fonts.mono};
         font-weight: 500;
     }
+    .signal {
+        flex-basis: 100%;
+        display: flex;
+        justify-content: space-between;
+    }
 `;
+
+const formatSignal = (v: number) =>
+    Number.isNaN(v) ? 'n/a' : v === 0 ? '0' : Math.abs(v) >= 1000 || Math.abs(v) < 0.001 ? v.toExponential(2) : v.toPrecision(4);
 
 const formatEnergy = (e: number) => (e === 0 ? '0' : e < 1e-3 || e >= 1e5 ? e.toExponential(2) : e.toPrecision(4));
 
@@ -264,6 +275,12 @@ function StatsHudImpl({ stats, history, nodes, edges, selected, metrics }: Props
                             {selected.x.toFixed(0)}, {selected.y.toFixed(0)}
                         </strong>
                     </span>
+                    {selected.signal && (
+                        <span className="signal">
+                            {selected.signal.label}
+                            <strong>{formatSignal(selected.signal.value)}</strong>
+                        </span>
+                    )}
                 </Selected>
             )}
         </Root>

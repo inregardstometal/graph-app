@@ -14,6 +14,11 @@ export const colors = {
     danger: '#ff7a8a',
     nodeLow: '#7aa2ff',
     nodeHigh: '#ff6ad5',
+    /** Heat ramp for per-node signals: cold → mid → hot */
+    heatCold: '#33407a',
+    heatMid: '#b25ee0',
+    heatHot: '#ffb347',
+    heatNone: '#4a5066',
     edge: '#9aa6c7',
 };
 

@@ -1,4 +1,4 @@
-import { BaseLayoutMetric, type MetricResult } from './LayoutMetric';
+import { BaseNodeLayoutMetric, type MetricResult } from './LayoutMetric';
 import type { MetricInput } from './MetricInput';
 import { adjacencyLists, kthSmallest } from './metricUtils';
 
@@ -19,7 +19,7 @@ import { adjacencyLists, kthSmallest } from './metricUtils';
  * Isolated nodes are skipped. For context, `Random baseline` is the expected
  * score for uniformly random positions: the mean of k / (N − 1).
  */
-export class NeighbourhoodPreservationMetric extends BaseLayoutMetric {
+export class NeighbourhoodPreservationMetric extends BaseNodeLayoutMetric {
     readonly id = 'neighbourhood-preservation';
     readonly name = 'Neighbourhood preservation';
     readonly description =
@@ -27,7 +27,18 @@ export class NeighbourhoodPreservationMetric extends BaseLayoutMetric {
     readonly better = 'higher' as const;
     readonly complexity = 'O(N²)';
 
-    protected compute({ nodes, edges }: MetricInput): Omit<MetricResult, 'elapsedMs'> {
+    protected compute(input: MetricInput): Omit<MetricResult, 'elapsedMs'> {
+        return this.analyze(input, null);
+    }
+
+    /** Per node: that node's preservation score; NaN for isolated nodes */
+    protected computeNodes(input: MetricInput): Float64Array {
+        const perNode = new Float64Array(input.nodes.length).fill(NaN);
+        this.analyze(input, perNode);
+        return perNode;
+    }
+
+    private analyze({ nodes, edges }: MetricInput, perNode: Float64Array | null): Omit<MetricResult, 'elapsedMs'> {
         const n = nodes.length;
         const adjacency = adjacencyLists(n, edges);
 
@@ -89,6 +100,7 @@ export class NeighbourhoodPreservationMetric extends BaseLayoutMetric {
             for (const j of neighbors) isNeighbor[j] = 0;
 
             total += score;
+            if (perNode) perNode[i] = score;
             measured++;
             if (score >= 1 - 1e-12) perfect++;
             baseline += k / (n - 1);

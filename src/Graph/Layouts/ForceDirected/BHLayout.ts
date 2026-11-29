@@ -139,7 +139,9 @@ export class BHLayout extends FRLayout {
         }
 
         const len = dist < this._minDist ? this._minDist : dist;
-        const scalar = (this._C * this._K_squared * mass) / (len * len) / dist;
+        const magnitude = (this._C * this._K_squared * mass) / (len * len);
+        const scalar = magnitude / dist;
+        this.grossForce[i] += magnitude;
         fx[i] += dx * scalar;
         fy[i] += dy * scalar;
     }

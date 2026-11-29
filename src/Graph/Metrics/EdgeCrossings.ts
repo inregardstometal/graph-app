@@ -1,4 +1,4 @@
-import { BaseLayoutMetric, type MetricResult } from './LayoutMetric';
+import { BaseNodeLayoutMetric, type MetricResult } from './LayoutMetric';
 import type { MetricInput } from './MetricInput';
 import { uniqueEdges } from './metricUtils';
 
@@ -15,8 +15,10 @@ import { uniqueEdges } from './metricUtils';
  * `normalized` is crossings divided by the number of edge pairs that could
  * cross at all (pairs not sharing an endpoint), following Purchase's
  * edge-crossing metric. 0 is a planar drawing.
+ *
+ * Per node: the number of crossings involving the node's edges.
  */
-export class EdgeCrossingsMetric extends BaseLayoutMetric {
+export class EdgeCrossingsMetric extends BaseNodeLayoutMetric {
     readonly id = 'edge-crossings';
     readonly name = 'Edge crossings';
     readonly description =
@@ -24,7 +26,21 @@ export class EdgeCrossingsMetric extends BaseLayoutMetric {
     readonly better = 'lower' as const;
     readonly complexity = 'O(E²)';
 
-    protected compute({ nodes, edges }: MetricInput): Omit<MetricResult, 'elapsedMs'> {
+    protected compute(input: MetricInput): Omit<MetricResult, 'elapsedMs'> {
+        return this.analyze(input, null);
+    }
+
+    protected computeNodes(input: MetricInput): Float64Array {
+        const perNode = new Float64Array(input.nodes.length);
+        this.analyze(input, perNode);
+        return perNode;
+    }
+
+    /**
+     * Count crossings, optionally adding each crossing to its four endpoints
+     * in `perNode`
+     */
+    private analyze({ nodes, edges }: MetricInput, perNode: Float64Array | null): Omit<MetricResult, 'elapsedMs'> {
         const segments = uniqueEdges(nodes.length, edges);
         const m = segments.length / 2;
 
@@ -67,6 +83,12 @@ export class EdgeCrossingsMetric extends BaseLayoutMetric {
 
                 if (o1 * o2 < 0 && o3 * o4 < 0) {
                     crossings++;
+                    if (perNode) {
+                        perNode[i0]++;
+                        perNode[i1]++;
+                        perNode[j0]++;
+                        perNode[j1]++;
+                    }
                 } else if (
                     (o1 === 0 && onSegment(ax[i], ay[i], bx[i], by[i], ax[j], ay[j])) ||
                     (o2 === 0 && onSegment(ax[i], ay[i], bx[i], by[i], bx[j], by[j])) ||

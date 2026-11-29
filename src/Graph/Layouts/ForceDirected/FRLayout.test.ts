@@ -306,4 +306,75 @@ describe('FRLayout', () => {
             expect(() => (layout.stepSize = 0)).toThrow(RangeError);
         });
     });
+
+    describe('node force signals', () => {
+        it('start at zero and fill in after an iteration', () => {
+            const layout = new FRLayout(GraphGen.weakSparse(30));
+            layout.initialize();
+            expect(Math.max(...layout.nodeSignals.force)).toBe(0);
+
+            layout.advanceBy(1);
+            const { force, swing, traction, balance } = layout.nodeSignals;
+            expect(Math.max(...force)).toBeGreaterThan(0);
+            // No previous iteration yet: no swing, traction is the force itself
+            expect(Math.max(...swing)).toBe(0);
+            expect(Array.from(traction)).toEqual(Array.from(force));
+            for (const b of balance) {
+                expect(b).toBeGreaterThanOrEqual(0);
+                expect(b).toBeLessThanOrEqual(1 + 1e-12);
+            }
+        });
+
+        it('force magnitudes match the energy', () => {
+            const layout = new FRLayout(GraphGen.weakSparse(40));
+            layout.advanceBy(3);
+            const energy = layout.nodeSignals.force.reduce((a, f) => a + f * f, 0);
+            expect(energy).toBeCloseTo(layout.energy, 6);
+        });
+
+        it('swing and traction combine the last two forces', () => {
+            const layout = new FRLayout(GraphGen.weakSparse(20));
+            layout.advanceBy(4);
+            const prev = Array.from(layout.nodeSignals.force);
+            layout.advanceBy(1);
+            const { force, swing, traction } = layout.nodeSignals;
+            for (let i = 0; i < force.length; i++) {
+                // |a − b| and |a + b| / 2 are bounded by the magnitudes (triangle inequality)
+                expect(swing[i]).toBeLessThanOrEqual(force[i] + prev[i] + 1e-9);
+                expect(traction[i]).toBeLessThanOrEqual((force[i] + prev[i]) / 2 + 1e-9);
+                expect(traction[i]).toBeGreaterThanOrEqual(Math.abs(force[i] - prev[i]) / 2 - 1e-9);
+            }
+        });
+
+        it('balance is 0 where forces cancel', () => {
+            // A connected pair at the equilibrium distance: spring and repulsion cancel
+            const layout = new FRLayout(graphOf(['a', 'b'], [['a', 'b']]));
+            layout.advanceBy(1);
+            expect(layout.nodeSignals.balance[0]).toBeCloseTo(0, 9);
+            expect(layout.nodeSignals.balance[1]).toBeCloseTo(0, 9);
+        });
+
+        it('balance is 1 for a node pushed by a single force', () => {
+            const layout = new FRLayout(graphOf(['a', 'b'], []));
+            layout.advanceBy(1);
+            expect(layout.nodeSignals.balance[0]).toBeCloseTo(1, 12);
+        });
+
+        it('reset on initialize and carried over by copyStateFrom', () => {
+            const graph = GraphGen.grid(4, 4);
+            const source = new FRLayout(graph);
+            source.advanceBy(10);
+
+            const target = new FRLayout(graph);
+            target.copyStateFrom(source);
+            expect(Array.from(target.nodeSignals.swing)).toEqual(Array.from(source.nodeSignals.swing));
+
+            source.advanceBy(1);
+            target.advanceBy(1);
+            expect(Array.from(target.nodeSignals.swing)).toEqual(Array.from(source.nodeSignals.swing));
+
+            source.initialize();
+            expect(Math.max(...source.nodeSignals.traction)).toBe(0);
+        });
+    });
 });

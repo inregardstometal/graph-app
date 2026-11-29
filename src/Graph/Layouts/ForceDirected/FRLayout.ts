@@ -3,6 +3,25 @@ import { Graph, FlatGraph, FlatNode } from "../../Graphs";
 import { Vec2D } from "../../../Utils";
 
 /**
+ * Per-node force signals, one value per node. Together they say whether a
+ * node is still settling:
+ */
+export interface NodeForceSignals {
+    /** |F|: magnitude of the net force */
+    force: Float64Array;
+    /** |F(t) − F(t−1)|: how much the force changed direction. High = oscillating */
+    swing: Float64Array;
+    /** |F(t) + F(t−1)| / 2: consistent push. High = still travelling somewhere */
+    traction: Float64Array;
+    /**
+     * |net| / Σ|individual forces|, in [0, 1] and independent of scale. Near 0:
+     * forces cancel (relaxed, or squeezed between opposing forces). Near 1:
+     * pushed consistently one way.
+     */
+    balance: Float64Array;
+}
+
+/**
  * Fruchterman-Reingold force directed graph layout, somewhat modified from the
  * original: forces use the inverse-square repulsion and adaptive cooling found
  * in `_GraphLayout` (after Yifan Hu).
@@ -28,6 +47,14 @@ export class FRLayout extends ForceDirectedLayout {
     /** Per-iteration net force buffers, reused between iterations */
     protected forceX: Float64Array;
     protected forceY: Float64Array;
+    /** Last iteration's net forces, for swing and traction */
+    protected prevForceX: Float64Array;
+    protected prevForceY: Float64Array;
+    protected hasPrevForces = false;
+    /** Sum of the magnitudes of every force acting on each node this iteration */
+    protected grossForce: Float64Array;
+
+    protected readonly signals: NodeForceSignals;
 
     /*
         FORCES
@@ -190,6 +217,14 @@ export class FRLayout extends ForceDirectedLayout {
     }
 
     /** Nodes in index order, with their live positions and velocities */
+    /**
+     * Per-node force signals from the most recent iteration, in `nodeList`
+     * order. Live views: overwritten every iteration, so copy to keep.
+     */
+    get nodeSignals(): Readonly<NodeForceSignals> {
+        return this.signals;
+    }
+
     get nodeList(): readonly FlatNode[] {
         return this.nodes;
     }
@@ -211,8 +246,18 @@ export class FRLayout extends ForceDirectedLayout {
                 .filter((j): j is number => j !== undefined && j !== i)
         );
 
-        this.forceX = new Float64Array(this.nodes.length);
-        this.forceY = new Float64Array(this.nodes.length);
+        const n = this.nodes.length;
+        this.forceX = new Float64Array(n);
+        this.forceY = new Float64Array(n);
+        this.prevForceX = new Float64Array(n);
+        this.prevForceY = new Float64Array(n);
+        this.grossForce = new Float64Array(n);
+        this.signals = {
+            force: new Float64Array(n),
+            swing: new Float64Array(n),
+            traction: new Float64Array(n),
+            balance: new Float64Array(n),
+        };
     }
 
     /**
@@ -321,6 +366,12 @@ export class FRLayout extends ForceDirectedLayout {
         this._iteration = other._iteration;
         this._converged = other._converged;
         this._initialized = other._initialized;
+        this.prevForceX.set(other.prevForceX);
+        this.prevForceY.set(other.prevForceY);
+        this.hasPrevForces = other.hasPrevForces;
+        for (const key of Object.keys(this.signals) as (keyof NodeForceSignals)[]) {
+            this.signals[key].set(other.signals[key]);
+        }
     }
 
     /**
@@ -347,6 +398,8 @@ export class FRLayout extends ForceDirectedLayout {
         this._stale = 0;
         this._iteration = 0;
         this._converged = false;
+        this.hasPrevForces = false;
+        for (const signal of Object.values(this.signals)) signal.fill(0);
     }
 
     /**
@@ -375,6 +428,7 @@ export class FRLayout extends ForceDirectedLayout {
         const fy = this.forceY;
         fx.fill(0);
         fy.fill(0);
+        this.grossForce.fill(0);
 
         this.accumulateRepulsiveForces(fx, fy);
         this.accumulateSpringForces(fx, fy);
@@ -383,6 +437,41 @@ export class FRLayout extends ForceDirectedLayout {
             this._energy += fx[i] * fx[i] + fy[i] * fy[i];
             this.nodes[i].v.add(new Vec2D([fx[i], fy[i]]));
         }
+
+        this.updateSignals();
+    }
+
+    /**
+     * Derive per-node signals from this iteration's and the previous
+     * iteration's net forces, then keep this iteration's for next time
+     */
+    protected updateSignals(): void {
+        const { force, swing, traction, balance } = this.signals;
+        const fx = this.forceX, fy = this.forceY;
+        const px = this.prevForceX, py = this.prevForceY;
+        const gross = this.grossForce;
+
+        for (let i = 0; i < this.nodes.length; i++) {
+            const magnitude = Math.sqrt(fx[i] * fx[i] + fy[i] * fy[i]);
+            force[i] = magnitude;
+            balance[i] = gross[i] > 0 ? magnitude / gross[i] : 0;
+            if (this.hasPrevForces) {
+                const sx = fx[i] - px[i], sy = fy[i] - py[i];
+                const tx = fx[i] + px[i], ty = fy[i] + py[i];
+                swing[i] = Math.sqrt(sx * sx + sy * sy);
+                traction[i] = Math.sqrt(tx * tx + ty * ty) / 2;
+            } else {
+                swing[i] = 0;
+                traction[i] = magnitude;
+            }
+        }
+
+        // Swap rather than copy: the old buffers are cleared next iteration
+        this.prevForceX = fx;
+        this.prevForceY = fy;
+        this.forceX = px;
+        this.forceY = py;
+        this.hasPrevForces = true;
     }
 
     /**
@@ -400,6 +489,7 @@ export class FRLayout extends ForceDirectedLayout {
         const n = nodes.length;
         const strength = this._C * this._K_squared;
         const minDist = this._minDist;
+        const gross = this.grossForce;
 
         for (let i = 0; i < n; i++) {
             const ri = nodes[i].r;
@@ -417,7 +507,10 @@ export class FRLayout extends ForceDirectedLayout {
                 }
 
                 const len = dist < minDist ? minDist : dist;
-                const scalar = strength / (len * len) / dist;
+                const magnitude = strength / (len * len);
+                const scalar = magnitude / dist;
+                gross[i] += magnitude;
+                gross[j] += magnitude;
                 fx[i] += dx * scalar;
                 fy[i] += dy * scalar;
                 fx[j] -= dx * scalar;
@@ -433,6 +526,7 @@ export class FRLayout extends ForceDirectedLayout {
         const nodes = this.nodes;
         const minDist = this._minDist;
         const K = this._K;
+        const gross = this.grossForce;
 
         for (let i = 0; i < nodes.length; i++) {
             const ri = nodes[i].r;
@@ -446,7 +540,9 @@ export class FRLayout extends ForceDirectedLayout {
                 }
 
                 const len = dist < minDist ? minDist : dist;
-                const scalar = -len / K / dist;
+                const magnitude = len / K;
+                const scalar = -magnitude / dist;
+                gross[i] += magnitude;
                 fx[i] += dx * scalar;
                 fy[i] += dy * scalar;
             }

@@ -1,4 +1,5 @@
 import { BHLayout, FRLayout, GraphGen, type Graph } from 'Graph';
+import type { NodeColoring, PriorityCost } from './nodeColoring';
 
 export type Algorithm = 'fr' | 'bh';
 
@@ -32,7 +33,9 @@ export interface DisplayParams {
     nodeSize: number;
     edgeOpacity: number;
     showLabels: boolean;
-    colorByDegree: boolean;
+    colorBy: NodeColoring;
+    /** Quality cost that kick priority combines with motion */
+    priorityCost: PriorityCost;
     autoFit: boolean;
 }
 
@@ -220,7 +223,9 @@ export const defaultDisplayParams: DisplayParams = {
     nodeSize: 14,
     edgeOpacity: 0.45,
     showLabels: false,
-    colorByDegree: true,
+    colorBy: 'degree',
+    // Located crossing tangles best in tests; local stress did no better than random
+    priorityCost: 'crossings',
     autoFit: true,
 };
 

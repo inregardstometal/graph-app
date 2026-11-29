@@ -13,6 +13,7 @@ import {
     type DisplayParams,
     type Algorithm,
 } from './params';
+import { NodeColoringSection, type ScoreLegend } from './NodeColoringSection';
 
 const Panel = styled.aside`
     ${glass}
@@ -88,6 +89,7 @@ interface Props {
     metricRecords: MetricRecords;
     onMetricSettingsChange: (patch: Partial<MetricSettings>) => void;
     onComputeMetric: (id?: string) => void;
+    scoreLegend: ScoreLegend | null;
 }
 
 type Tab = 'parameters' | 'metrics';
@@ -107,6 +109,7 @@ function ControlPanelImpl({
     metricRecords,
     onMetricSettingsChange,
     onComputeMetric,
+    scoreLegend,
 }: Props) {
     const [tab, setTab] = useState<Tab>('parameters');
 
@@ -205,14 +208,11 @@ function ControlPanelImpl({
                             />
                         </Section>
 
+                        <NodeColoringSection display={display} legend={scoreLegend} onDisplayChange={onDisplayChange} />
+
                         <Section title="Display" defaultOpen={false}>
                             {displaySlider('nodeSize')}
                             {displaySlider('edgeOpacity')}
-                            <Toggle
-                                label="Color by degree"
-                                checked={display.colorByDegree}
-                                onChange={(colorByDegree) => onDisplayChange({ colorByDegree })}
-                            />
                             <Toggle
                                 label="Show labels"
                                 checked={display.showLabels}

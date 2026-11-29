@@ -10,6 +10,7 @@ export * from './EdgeCrossings';
 export * from './EdgeLengthVariation';
 export * from './Stress';
 export * from './NeighbourhoodPreservation';
+export * from './NodeSignals';
 
 /**
  * Every available layout metric. The UI lists these, so a new metric only

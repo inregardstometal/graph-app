@@ -11,10 +11,38 @@ export function buildStylesheet(
     [minDegree, maxDegree]: [number, number]
 ): cytoscape.StylesheetJson {
     const size = display.nodeSize;
+    const byHeat = display.colorBy !== 'degree' && display.colorBy !== 'none';
     const nodeColor =
-        display.colorByDegree && maxDegree > minDegree
+        display.colorBy === 'degree' && maxDegree > minDegree
             ? `mapData(degree, ${minDegree}, ${maxDegree}, ${colors.nodeLow}, ${colors.nodeHigh})`
             : colors.accent;
+
+    // Per-node signals: data(score) is heat in [0, 1], or -1 where undefined.
+    // mapData blends two colors, so the three-stop ramp is split in halves.
+    const heatStyles: cytoscape.StylesheetJson = byHeat
+        ? [
+              // Hot nodes also grow, so hot spots stand out when zoomed out
+              {
+                  selector: 'node[score >= 0]',
+                  style: {
+                      width: `mapData(score, 0, 1, ${size * 0.7}, ${size * 1.6})`,
+                      height: `mapData(score, 0, 1, ${size * 0.7}, ${size * 1.6})`,
+                  },
+              },
+              {
+                  selector: 'node[score >= 0][score <= 0.5]',
+                  style: { 'background-color': `mapData(score, 0, 0.5, ${colors.heatCold}, ${colors.heatMid})` },
+              },
+              {
+                  selector: 'node[score > 0.5]',
+                  style: { 'background-color': `mapData(score, 0.5, 1, ${colors.heatMid}, ${colors.heatHot})` },
+              },
+              {
+                  selector: 'node[score < 0]',
+                  style: { 'background-color': colors.heatNone },
+              },
+          ]
+        : [];
 
     return [
         {
@@ -37,6 +65,7 @@ export function buildStylesheet(
                 'transition-duration': 150,
             },
         },
+        ...heatStyles,
         {
             selector: 'node:selected, node:grabbed',
             style: {

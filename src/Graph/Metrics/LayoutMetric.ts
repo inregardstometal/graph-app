@@ -56,7 +56,7 @@ export abstract class BaseLayoutMetric implements LayoutMetric {
      */
     protected abstract compute(input: MetricInput): Omit<MetricResult, 'elapsedMs'>;
 
-    private static validate({ nodes, edges }: MetricInput): void {
+    protected static validate({ nodes, edges }: MetricInput): void {
         const n = nodes.length;
         for (const [s, t] of edges) {
             if (!(s >= 0 && s < n && t >= 0 && t < n) || !Number.isInteger(s) || !Number.isInteger(t)) {
@@ -64,4 +64,46 @@ export abstract class BaseLayoutMetric implements LayoutMetric {
             }
         }
     }
+}
+
+/**
+ * Per-node breakdown of a metric.
+ */
+export interface NodeScores {
+    /**
+     * One value per node, in `input.nodes` order, in the same direction as the
+     * metric's `better`. NaN where the metric isn't defined for a node (e.g.
+     * isolated nodes).
+     */
+    readonly values: Float64Array;
+    readonly elapsedMs: number;
+}
+
+/**
+ * A layout metric that can also say how much each node contributes, so
+ * problem areas of a layout can be located rather than only measured.
+ */
+export interface NodeLayoutMetric extends LayoutMetric {
+    evaluateNodes(input: MetricInput): NodeScores;
+}
+
+export const hasNodeScores = (metric: LayoutMetric): metric is NodeLayoutMetric =>
+    typeof (metric as Partial<NodeLayoutMetric>).evaluateNodes === 'function';
+
+/**
+ * Base class for metrics with a per-node breakdown. Subclasses implement
+ * both {@link compute} and {@link computeNodes}.
+ */
+export abstract class BaseNodeLayoutMetric extends BaseLayoutMetric implements NodeLayoutMetric {
+    public evaluateNodes(input: MetricInput): NodeScores {
+        BaseLayoutMetric.validate(input);
+        const start = performance.now();
+        const values = this.computeNodes(input);
+        return { values, elapsedMs: performance.now() - start };
+    }
+
+    /**
+     * Compute per-node values. The input has already been validated.
+     */
+    protected abstract computeNodes(input: MetricInput): Float64Array;
 }

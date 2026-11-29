@@ -13,6 +13,8 @@ import {
     type MetricSettings,
 } from './MetricsPanel';
 import { StatsHud, type SelectedNode, type SimStats, type SimStatus } from './StatsHud';
+import { coloringOption, computeNodeScores, isDynamicColoring, type NodeScores } from './nodeColoring';
+import type { ScoreLegend } from './NodeColoringSection';
 import { buildStylesheet } from './graphStyle';
 import { PerfMeter } from './PerfMeter';
 import { createPerfCounters } from './perf';
@@ -261,6 +263,9 @@ const DOCK_INSET = 92;
 const FIT_MARGIN = 32;
 const MAX_FIT_ZOOM = 2;
 const HISTORY_LENGTH = 240;
+/** Node colors refresh at most this often, and less often if computing them is slow */
+const SCORE_MIN_INTERVAL_MS = 150;
+const SCORE_COST_MULTIPLIER = 8;
 /** Values kept for each metric's history chart */
 const METRIC_HISTORY = 120;
 /** Per-frame time budget while solving, leaving headroom for rendering */
@@ -311,6 +316,11 @@ const GraphVisualizer = () => {
     const grabbedRef = useRef(new Set<number>());
     const selectedIndexRef = useRef<number | null>(null);
     const historyRef = useRef<number[]>([]);
+    // Per-node scores for the current node coloring, when it's dynamic
+    const nodeScoresRef = useRef<NodeScores | null>(null);
+    // When scores were last computed, and how long that took
+    const lastScoreAtRef = useRef(-Infinity);
+    const lastScoreMsRef = useRef(0);
     const perfRef = useRef(createPerfCounters());
 
     /*
@@ -404,11 +414,15 @@ const GraphVisualizer = () => {
         const layout = layoutRef.current;
         if (index === null || !layout) return null;
         const node = layout.nodeList[index];
+        const scores = nodeScoresRef.current;
         return {
             id: node.id,
             degree: cyNodesRef.current[index].data('degree'),
             x: node.r.x,
             y: node.r.y,
+            signal: scores
+                ? { label: coloringOption(displayRef.current.colorBy).label, value: scores.raw[index] }
+                : undefined,
         };
     }, []);
 
@@ -469,6 +483,49 @@ const GraphVisualizer = () => {
         setMetricRecords({});
     }, []);
 
+    /*
+        NODE COLORING
+    */
+    const [scoreLegend, setScoreLegend] = useState<ScoreLegend | null>(null);
+
+    /** Recompute per-node scores for the current coloring and push them to the renderer */
+    const refreshNodeScores = useCallback(() => {
+        const cy = cyRef.current;
+        const layout = layoutRef.current;
+        if (!cy || !layout) return;
+
+        const { colorBy, priorityCost } = displayRef.current;
+        const scores = isDynamicColoring(colorBy)
+            ? computeNodeScores(colorBy, priorityCost, layout, { nodes: layout.nodeList, edges: edgePairsRef.current })
+            : null;
+        nodeScoresRef.current = scores;
+        lastScoreAtRef.current = performance.now();
+        lastScoreMsRef.current = scores?.elapsedMs ?? 0;
+        if (!scores) {
+            setScoreLegend(null);
+            return;
+        }
+
+        const cyNodes = cyNodesRef.current;
+        cy.batch(() => {
+            for (let i = 0; i < cyNodes.length; i++) {
+                const heat = scores.heat[i];
+                cyNodes[i].data('score', Number.isNaN(heat) ? -1 : heat);
+            }
+        });
+        setScoreLegend({ min: scores.min, max: scores.max, elapsedMs: scores.elapsedMs });
+        setSelected(readSelected());
+    }, [readSelected]);
+
+    /** Refresh node scores if the coloring is dynamic and the throttle allows */
+    const maybeRefreshNodeScores = useCallback(() => {
+        if (!isDynamicColoring(displayRef.current.colorBy)) return;
+        const wait = Math.max(SCORE_MIN_INTERVAL_MS, lastScoreMsRef.current * SCORE_COST_MULTIPLIER);
+        if (performance.now() - lastScoreAtRef.current >= wait) {
+            refreshNodeScores();
+        }
+    }, [refreshNodeScores]);
+
     /** Generate a new graph and load it into the layout and the renderer */
     const loadGraph = useCallback(
         (type: GraphType, n: number) => {
@@ -497,7 +554,7 @@ const GraphVisualizer = () => {
                 cy.add([
                     ...snapshot.nodes.map((node, i) => ({
                         group: 'nodes' as const,
-                        data: { id: node.data.id, degree: degrees[i] },
+                        data: { id: node.data.id, degree: degrees[i], score: 0 },
                         position: { x: node.position!.x, y: node.position!.y },
                     })),
                     // Prefix edge ids: cytoscape shares one id space across
@@ -520,12 +577,13 @@ const GraphVisualizer = () => {
                 snapshot.edges.map((edge) => edge.data)
             );
             clearMetrics();
+            refreshNodeScores();
 
             setCounts({ nodes: snapshot.nodes.length, edges: snapshot.edges.length });
             fit();
             publish('idle');
         },
-        [fit, publish, clearMetrics]
+        [fit, publish, clearMetrics, refreshNodeScores]
     );
 
     /*
@@ -565,6 +623,7 @@ const GraphVisualizer = () => {
             const i = indexOf(e.target);
             if (i !== undefined) grabbedRef.current.delete(i);
             layoutRef.current?.wake();
+            refreshNodeScores();
         });
 
         cy.on('resize', () => {
@@ -627,8 +686,9 @@ const GraphVisualizer = () => {
 
     useEffect(() => {
         cyRef.current?.style(buildStylesheet(display, degreeRangeRef.current));
+        refreshNodeScores();
         if (display.autoFit) fit();
-    }, [display, fit]);
+    }, [display, fit, refreshNodeScores]);
 
     /*
         SIMULATION LOOP
@@ -644,6 +704,7 @@ const GraphVisualizer = () => {
             setMode('idle');
             // One final measurement of where the layout came to rest
             if (metricSettingsRef.current.live) computeMetrics(liveMetricIds(metricSettingsRef.current));
+            refreshNodeScores();
             publish(status);
             if (status !== 'idle') fit();
         };
@@ -695,6 +756,8 @@ const GraphVisualizer = () => {
             perf.iterations += layout.iteration - iterationsBefore;
             recordEnergy();
 
+            maybeRefreshNodeScores();
+
             // Live metrics. abs() also catches the iteration count resetting.
             const metrics = metricSettingsRef.current;
             if (metrics.live && Math.abs(layout.iteration - lastMetricIterationRef.current) >= metrics.interval) {
@@ -715,7 +778,7 @@ const GraphVisualizer = () => {
         layoutRef.current?.wake();
         raf = requestAnimationFrame(frame);
         return () => cancelAnimationFrame(raf);
-    }, [mode, fit, publish, recordEnergy, syncPositions, computeMetrics]);
+    }, [mode, fit, publish, recordEnergy, syncPositions, computeMetrics, refreshNodeScores, maybeRefreshNodeScores]);
 
     /*
         ACTIONS
@@ -740,8 +803,9 @@ const GraphVisualizer = () => {
         layout.advanceBy(1);
         syncPositions();
         recordEnergy();
+        refreshNodeScores();
         publish('idle');
-    }, [publish, recordEnergy, syncPositions]);
+    }, [publish, recordEnergy, syncPositions, refreshNodeScores]);
 
     const solve = useCallback(() => setMode('solving'), []);
 
@@ -753,6 +817,7 @@ const GraphVisualizer = () => {
         // progress carries on from the kicked positions
         layout.randomKick(kickStrength * layout.spacing);
         syncPositions();
+        refreshNodeScores();
         if (displayRef.current.autoFit) fit();
 
         if (mode === 'idle') {
@@ -762,24 +827,26 @@ const GraphVisualizer = () => {
                 publish('idle');
             }
         }
-    }, [mode, fit, publish, syncPositions]);
+    }, [mode, fit, publish, syncPositions, refreshNodeScores]);
 
     const resetToGrid = useCallback(() => {
         layoutRef.current?.initialize();
         historyRef.current = [];
         syncPositions();
+        refreshNodeScores();
         fit();
         publish('idle');
         setMode('idle');
-    }, [fit, publish, syncPositions]);
+    }, [fit, publish, syncPositions, refreshNodeScores]);
 
     const shuffle = useCallback(() => {
         layoutRef.current?.randomize();
         historyRef.current = [];
         syncPositions();
+        refreshNodeScores();
         fit();
         publish('idle');
-    }, [fit, publish, syncPositions]);
+    }, [fit, publish, syncPositions, refreshNodeScores]);
 
     const reheat = useCallback(() => {
         const layout = layoutRef.current;
@@ -1012,6 +1079,7 @@ const GraphVisualizer = () => {
                     metricRecords={metricRecords}
                     onMetricSettingsChange={updateMetricSettings}
                     onComputeMetric={computeFromPanel}
+                    scoreLegend={scoreLegend}
                 />
             )}
         </Stage>
