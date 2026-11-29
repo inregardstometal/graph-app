@@ -1,359 +1,937 @@
 import cytoscape from 'cytoscape';
 import styled from '@emotion/styled';
-import { usePrevious } from 'Utils';
-import { ChangeEvent, useEffect, useState, useRef } from 'react'; 
-import { GraphGen, _GraphLayout, SerialGraph } from 'Graph';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { BHLayout, type FRLayout } from 'Graph';
+import { Vec2D } from 'Utils';
+import { colors, fonts, glass, radius, accentGradient } from './theme';
+import { Button, IconButton, Kbd, Select, Slider } from './controls';
+import { ControlPanel } from './ControlPanel';
+import { StatsHud, type SelectedNode, type SimStats, type SimStatus } from './StatsHud';
+import { buildStylesheet } from './graphStyle';
+import { PerfMeter } from './PerfMeter';
+import { createPerfCounters } from './perf';
+import {
+    CheckIcon,
+    FastForwardIcon,
+    InfinityIcon,
+    FitIcon,
+    GridIcon,
+    PanelIcon,
+    PauseIcon,
+    PlayIcon,
+    ShuffleIcon,
+    SparkIcon,
+    StepIcon,
+    ZapIcon,
+} from './icons';
+import {
+    applyLayoutParams,
+    createLayout,
+    defaultDisplayParams,
+    defaultLayoutParams,
+    generateGraph,
+    graphTypes,
+    type DisplayParams,
+    type GraphType,
+    type LayoutParams,
+    type ParamSpec,
+} from './params';
 
-interface Props {
+/*
+    LAYOUT
+*/
 
-}
-
-const Graph = styled.div`
-    width: 100%;
-    height: calc(100% - 50px);
-    border-radius: 10px;
-    border: 2px solid white;
-    overflow: hidden;
+const Stage = styled.div`
     position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    font-family: ${fonts.sans};
+    color: ${colors.text};
+    background:
+        radial-gradient(1200px 800px at 12% -10%, rgba(99, 102, 241, 0.22), transparent 60%),
+        radial-gradient(900px 700px at 105% 110%, rgba(208, 124, 255, 0.16), transparent 60%),
+        radial-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px) 0 0 / 26px 26px,
+        ${colors.bg};
 `;
 
-const InfoOverlay = styled.div`
-    width: 20%;
-    max-width: 300px;
-    background-color: transparent;
+const Canvas = styled.div`
     position: absolute;
-    top: 10px;
-    right: 10px;
-    color: white;
+    inset: 0;
+`;
+
+const LeftColumn = styled.div`
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    width: 300px;
     display: flex;
     flex-direction: column;
-    justify-content: flex-start;
-    align-items: flex-end;
-    z-index: 100;
-`
+    gap: 12px;
+    z-index: 10;
+`;
 
-const ButtonRow = styled.div`
-    background: white;
-    width: 100%;
-    height: 50px;
-    border-radius: 10px;
-    border: 2px solid white;
-    overflow: hidden;
+const Brand = styled.div`
+    ${glass}
+    padding: 16px;
+`;
+
+const Title = styled.div`
     display: flex;
     align-items: center;
-`;
+    gap: 10px;
+    margin-bottom: 16px;
 
-const HotBoibutton = styled.button`
-    padding: 12px;
-    background: white;
-    color: slategray;
-    font-weight: bolder;
-    border: none;
-    border-radius: 6px;
-    box-shadow: 0px 0px 5px 1px rgba(127,127,127,0.5);
-    margin: 0 10px;
-    cursor: pointer;
-`;
-
-const HotBoiInput = styled.input`
-    padding: 12px;
-    background: #F0F0F4;
-    color: slategray;
-    font-weight: bolder;
-    border: none;
-    border-radius: 6px;
-    box-shadow: 0px 0px 5px 1px rgba(127,127,127,0.5);
-    margin: 0 10px;
-`;
-
-const HotBoiSelect = styled.select`
-    padding: 12px;
-    background: #F0F0F4;
-    color: slategray;
-    font-weight: bolder;
-    border: none;
-    border-radius: 6px;
-    box-shadow: 0px 0px 5px 1px rgba(127,127,127,0.5);
-    margin: 0 10px;
-`;
-
-const gridLayout: cytoscape.LayoutOptions = {
-    name: 'grid',
-    avoidOverlapPadding: 10
-}
-
-const coseLayout: cytoscape.LayoutOptions = {
-    name: 'cose',
-    animate: false
-}
-
-const presetLayout: cytoscape.LayoutOptions = {
-    name: 'preset'
-}
-
-const circleLayout: cytoscape.LayoutOptions = {
-    name: 'circle'
-}
-
-const produceInfo = (info: any): HTMLElement[] => {
-    if(!info || typeof info !== 'object' || Object.keys(info).length === 0) {
-        const output = document.createElement('label');
-        return [output];
-    } else {
-        return Object.keys(info).map(key => {
-            const label = document.createElement('label');
-            label.innerText = `${key}: ${info[key]}\n`
-            return label;
-        });
+    .logo {
+        display: grid;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        background: ${accentGradient};
+        color: #0b0d18;
+        box-shadow: 0 6px 18px -6px rgba(208, 124, 255, 0.7);
     }
-}
+    h1 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+    }
+    p {
+        margin: 1px 0 0;
+        font-size: 11.5px;
+        color: ${colors.faint};
+    }
+`;
 
-const stylesheet: cytoscape.StylesheetJson = [
-    {
-        selector: 'node',
-        style: {
-          'background-color': '#ff04ea',
-          'label': 'data(id)'
-        }
-    },
-    {
-        selector: 'node:selected',
-        style: {
-            'border-width': 5,
-            'border-color': 'cyan'
-        }
-    },
-    {
-        selector: 'edge',
-        style: {
-          'width': 3,
-          'line-color': '#ccc',
-          'target-arrow-color': '#ccc',
-          'target-arrow-shape': 'triangle',
-          'curve-style': 'haystack'
-        }
-      }
-]
+const FieldLabel = styled.label`
+    display: block;
+    font-size: 12.5px;
+    color: ${colors.muted};
+    margin-bottom: 6px;
+`;
 
-enum Mode {
-    AFD = 'Adaptive Force Directed',
-    Tick = 'Tick Force Directed'
-}
+const Dock = styled.div`
+    ${glass}
+    position: absolute;
+    bottom: 16px;
+    /* The strip between the HUD and the parameter panel is symmetric */
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 6px;
+    border-radius: ${radius.pill};
+    z-index: 10;
 
-const GraphVisualizer = ({}: Props) => {
-    const [mode, setMode] = useState<Mode>(Mode.AFD);
-    const [layout, setLayout] = useState<_GraphLayout | null>(null);
-    const [cy, setCy] = useState<cytoscape.Core | null>(null);
-    const [el, setEl] = useState<HTMLElement | null>(null);
-    const [numNodes, setNumNodes] = useState<number>(10);
-    const [edgeLength, setEdgeLength] = useState<number>(1);
-    const [graphType, setGraphType] = useState<string>("weakSparse");
+    button {
+        border-radius: ${radius.pill};
+    }
 
-    const [int, setInt] = useState<number>(25);
-    const [interCode, setInterCode] = useState<ReturnType<typeof setInterval> | null>(null);
-    const iteration = useRef<number>(0);
+    /* Too narrow to fit beside the HUD: stack the HUD above the dock */
+    @media (max-width: 1060px) {
+        left: 16px;
+        transform: none;
+    }
+`;
+
+const Divider = styled.span`
+    width: 1px;
+    height: 22px;
+    margin: 0 4px;
+    background: ${colors.line};
+`;
+
+const PlayGroup = styled.div`
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 4px;
+`;
+
+const PlayButton = styled.button<{ playing: boolean }>`
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 50px;
+    height: 50px;
+    border: none;
+    border-radius: 50%;
+    color: #0b0d18;
+    background: ${accentGradient};
+    box-shadow: ${(p) =>
+        p.playing
+            ? '0 0 0 6px rgba(139, 157, 255, 0.18), 0 8px 24px -6px rgba(208, 124, 255, 0.8)'
+            : '0 8px 24px -8px rgba(208, 124, 255, 0.7)'};
+    cursor: pointer;
+    transition: transform 120ms ease, box-shadow 200ms ease;
+
+    &:hover {
+        transform: scale(1.05);
+    }
+    &:active {
+        transform: scale(0.96);
+    }
+    &:focus-visible {
+        outline: 2px solid ${colors.accent};
+        outline-offset: 3px;
+    }
+`;
+
+/** Marks the play button that stops by itself on convergence */
+const AutoStopBadge = styled.span`
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    display: grid;
+    place-items: center;
+    width: 17px;
+    height: 17px;
+    border-radius: 50%;
+    background: ${colors.bg};
+    color: ${colors.success};
+    border: 1.5px solid ${colors.success};
+`;
+
+/** Secondary play button for continuous runs: gradient ring, filled when active */
+const LoopButton = styled.button<{ playing: boolean }>`
+    display: grid;
+    place-items: center;
+    width: 42px;
+    height: 42px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    color: ${(p) => (p.playing ? '#0b0d18' : colors.text)};
+    background: ${(p) =>
+        p.playing
+            ? `${accentGradient} border-box`
+            : `linear-gradient(#141829, #141829) padding-box, ${accentGradient} border-box`};
+    box-shadow: ${(p) =>
+        p.playing ? '0 0 0 5px rgba(139, 157, 255, 0.18), 0 8px 24px -6px rgba(208, 124, 255, 0.8)' : 'none'};
+    cursor: pointer;
+    transition: transform 120ms ease, box-shadow 200ms ease;
+
+    &:hover {
+        transform: scale(1.06);
+    }
+    &:active {
+        transform: scale(0.95);
+    }
+    &:focus-visible {
+        outline: 2px solid ${colors.accent};
+        outline-offset: 3px;
+    }
+`;
+
+const Shortcuts = styled.div`
+    position: absolute;
+    top: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 14px;
+    padding: 7px 14px;
+    font-size: 11.5px;
+    color: ${colors.faint};
+    border-radius: ${radius.pill};
+    background: rgba(8, 10, 18, 0.35);
+    border: 1px solid ${colors.line};
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    z-index: 5;
+    pointer-events: none;
+    white-space: nowrap;
+
+    @media (max-width: 1100px) {
+        display: none;
+    }
+`;
+
+/** Space the floating panels take up at each edge of the viewport */
+const PANEL_INSET = 16 + 300 + 16;
+const DOCK_INSET = 92;
+const FIT_MARGIN = 32;
+const MAX_FIT_ZOOM = 2;
+const HISTORY_LENGTH = 240;
+/** Per-frame time budget while solving, leaving headroom for rendering */
+const SOLVE_BUDGET_MS = 14;
+
+/**
+ * running: stops on convergence or max iterations
+ * continuous: runs until stopped by the user
+ * solving: fast-forwards to convergence
+ */
+type Mode = 'idle' | 'running' | 'continuous' | 'solving';
+type RunMode = 'running' | 'continuous';
+
+const idleStats: SimStats = {
+    status: 'idle',
+    iteration: 0,
+    energy: 0,
+    stepSize: 0,
+    stale: 0,
+    stalePatience: 0,
+};
+
+const GraphVisualizer = () => {
+    /*
+        STATE
+    */
+    const [layoutParams, setLayoutParams] = useState<LayoutParams>(defaultLayoutParams);
+    const [display, setDisplay] = useState<DisplayParams>(defaultDisplayParams);
+    const [graphType, setGraphType] = useState<GraphType>('grid');
+    const [nodeCount, setNodeCount] = useState(200);
+    const [mode, setMode] = useState<Mode>('idle');
+    const [stats, setStats] = useState<SimStats>(idleStats);
+    const [history, setHistory] = useState<number[]>([]);
+    const [counts, setCounts] = useState({ nodes: 0, edges: 0 });
+    const [selected, setSelected] = useState<SelectedNode | null>(null);
+    const [panelOpen, setPanelOpen] = useState(true);
+
+    /*
+        REFS (mutable simulation state that shouldn't trigger renders)
+    */
+    const containerRef = useRef<HTMLDivElement | null>(null);
+    const cyRef = useRef<cytoscape.Core | null>(null);
+    const layoutRef = useRef<FRLayout | null>(null);
+    // cytoscape nodes aligned by index with layout.nodeList
+    const cyNodesRef = useRef<cytoscape.NodeSingular[]>([]);
+    const indexByIdRef = useRef(new Map<string, number>());
+    const degreeRangeRef = useRef<[number, number]>([0, 0]);
+    const grabbedRef = useRef(new Set<number>());
+    const selectedIndexRef = useRef<number | null>(null);
+    const historyRef = useRef<number[]>([]);
+    const perfRef = useRef(createPerfCounters());
+    const layoutParamsRef = useRef(layoutParams);
+    const displayRef = useRef(display);
 
     useEffect(() => {
-        setEl(document.getElementById('graph-target'));
+        layoutParamsRef.current = layoutParams;
+    }, [layoutParams]);
+    useEffect(() => {
+        displayRef.current = display;
+    }, [display]);
+
+    /*
+        HELPERS
+    */
+    const syncPositions = useCallback(() => {
+        const cy = cyRef.current;
+        const layout = layoutRef.current;
+        if (!cy || !layout) return;
+
+        const nodes = layout.nodeList;
+        const cyNodes = cyNodesRef.current;
+        const grabbed = grabbedRef.current;
+        cy.batch(() => {
+            for (let i = 0; i < nodes.length; i++) {
+                if (!grabbed.has(i)) {
+                    cyNodes[i].position({ x: nodes[i].r.x, y: nodes[i].r.y });
+                }
+            }
+        });
     }, []);
 
+    const panelOpenRef = useRef(panelOpen);
     useEffect(() => {
-        if (!cy && el) {
-            let graph;
-            iteration.current = 0;
-            if (interCode) {
-                clearTimeout(interCode);
-                setInterCode(null);
-                iteration.current = 0;
-            }
+        panelOpenRef.current = panelOpen;
+    }, [panelOpen]);
 
-            switch (graphType) {
-                case "weakSparse":
-                    graph = GraphGen.weakSparse(numNodes);
-                    break;
+    /** Fit the graph into the area left uncovered by the floating panels */
+    const fit = useCallback(() => {
+        const cy = cyRef.current;
+        if (!cy || cy.elements().empty()) return;
 
-                case "dense":
-                    graph = GraphGen.dense(numNodes);
-                    break;
-            
-                case "dandelion":
-                    graph = GraphGen.dandelion(numNodes, edgeLength);        
-                    break;    
-            
-                case "wagonWheel":
-                    graph = GraphGen.wagonWheel(numNodes, edgeLength);        
-                    break;
+        const width = cy.width();
+        const height = cy.height();
+        // Fall back to the full viewport when the panels leave too little room
+        const left = width - 2 * PANEL_INSET > 240 ? PANEL_INSET : 0;
+        const right = panelOpenRef.current && left ? PANEL_INSET : left ? 16 : 0;
+        const area = {
+            x1: left + FIT_MARGIN,
+            x2: width - right - FIT_MARGIN,
+            y1: 56 + FIT_MARGIN,
+            y2: height - DOCK_INSET - FIT_MARGIN,
+        };
 
-                case "grid":
-                default:
-                    const width = Math.floor(Math.sqrt(numNodes));
-                    graph = GraphGen.grid(width, width);
-                    break;
-            }
+        const bb = cy.elements().boundingBox();
+        const zoom = Math.min(
+            MAX_FIT_ZOOM,
+            (area.x2 - area.x1) / Math.max(bb.w, 1),
+            (area.y2 - area.y1) / Math.max(bb.h, 1)
+        );
+        cy.viewport({
+            zoom,
+            pan: {
+                x: (area.x1 + area.x2) / 2 - zoom * (bb.x1 + bb.w / 2),
+                y: (area.y1 + area.y2) / 2 - zoom * (bb.y1 + bb.h / 2),
+            },
+        });
+    }, []);
 
-            const _layout = new _GraphLayout(graph);
+    // Re-fit into the space the panel frees up or takes away
+    useEffect(() => {
+        if (displayRef.current.autoFit) fit();
+    }, [panelOpen, fit]);
 
-            let data: SerialGraph
+    const readSelected = useCallback((): SelectedNode | null => {
+        const index = selectedIndexRef.current;
+        const layout = layoutRef.current;
+        if (index === null || !layout) return null;
+        const node = layout.nodeList[index];
+        return {
+            id: node.id,
+            degree: cyNodesRef.current[index].data('degree'),
+            x: node.r.x,
+            y: node.r.y,
+        };
+    }, []);
 
-            switch (mode) {
-                case Mode.AFD:
-                    data = _layout.adaptiveForceDirected().serialize();
-                    break;
-                case Mode.Tick:
-                    data = _layout.grid().serialize();
-                    break;
-            }
-
-            setLayout(_layout);
-
-            setCy(cytoscape({
-                container: el,
-                elements: data,
-                style: stylesheet,
-                layout: presetLayout
-            }));
-        }
-    }, [cy, el, edgeLength, graphType, numNodes, interCode]);
-
-
-
-    const refreshClick = () => {
-        setCy(null);
-    }
-
-    const numNodesChange = (event: ChangeEvent<HTMLInputElement>) => {
-        event.preventDefault();
-        const val = Number.parseInt(event.target.value);
-        if (val !== numNodes) {
-            setNumNodes(val);
-            setCy(null);
-        }
-    }
-
-    const edgeLengthChange = (event: ChangeEvent<HTMLInputElement>) => {
-        event.preventDefault();
-        const val = Number.parseInt(event.target.value);
-        if (val !== edgeLength) {
-            setEdgeLength(val);
-            setCy(null);
-        }
-    }
-
-    const graphTypeChange = (event: ChangeEvent<HTMLSelectElement>) => {
-        event.preventDefault();
-        const val = event.target.value;
-        if (val !== graphType){
-            setGraphType(val);
-            setCy(null);
-        }
-    }
-
-    const tickRef = useRef<HTMLLabelElement | null>(null);
-
-
-    const tick = () => {
-        if (cy && layout) {
-
-
-            const map = layout.tickForceDirected();
-
-            cy.nodes().positions(ele => {
-                const r = map.get(ele.id())?.r;
-                
-                if (r) {
-                    return {x: r.x, y: r.y};
-                } else {
-                    return ele.position();
-                }
+    /** Publish layout state to the HUD */
+    const publish = useCallback(
+        (status: SimStatus) => {
+            const layout = layoutRef.current;
+            if (!layout) return;
+            setStats({
+                status,
+                iteration: layout.iteration,
+                energy: layout.energy,
+                stepSize: layout.stepSize,
+                stale: layout.staleIterations,
+                stalePatience: layout.maxStaleIterations,
             });
-            iteration.current++;
-            if (tickRef.current) {
-                tickRef.current.innerText = iteration.current.toFixed(0);
+            setHistory(historyRef.current.slice());
+            setSelected(readSelected());
+        },
+        [readSelected]
+    );
+
+    const recordEnergy = useCallback(() => {
+        const energy = layoutRef.current?.energy ?? 0;
+        if (energy > 0) {
+            const h = historyRef.current;
+            h.push(Math.log10(energy));
+            if (h.length > HISTORY_LENGTH) h.shift();
+        }
+    }, []);
+
+    /** Generate a new graph and load it into the layout and the renderer */
+    const loadGraph = useCallback(
+        (type: GraphType, n: number) => {
+            const cy = cyRef.current;
+            if (!cy) return;
+
+            const layout = createLayout(generateGraph(type, n), layoutParamsRef.current);
+            layout.initialize();
+            layoutRef.current = layout;
+
+            // Build elements from the layout's snapshot, which dedupes any
+            // repeated ids the generators produce
+            const snapshot = layout.snapshot();
+            const degree = new Map<string, number>();
+            for (const { data } of snapshot.edges) {
+                degree.set(data.source, (degree.get(data.source) ?? 0) + 1);
+                degree.set(data.target, (degree.get(data.target) ?? 0) + 1);
             }
-            let metricString = '';
-            const metrics = layout.reportMetrics();
-            Object.keys(metrics).forEach(key => metricString += `${key}: ${metrics[key]}\n`);
-            console.log(metricString);
-        }
-    }
+            const degrees = snapshot.nodes.map((node) => degree.get(node.data.id) ?? 0);
+            degreeRangeRef.current = degrees.length
+                ? [Math.min(...degrees), Math.max(...degrees)]
+                : [0, 0];
 
-    const kick = () => {
-        if (cy && layout) {
-            layout.randomKick();
-
-            cy.nodes().positions(ele => {
-                const r = layout.graph.nodeMap.get(ele.id())?.r;
-
-                return r ? {x: r.x, y: r.y} : ele.position();
+            cy.batch(() => {
+                cy.elements().remove();
+                cy.add([
+                    ...snapshot.nodes.map((node, i) => ({
+                        group: 'nodes' as const,
+                        data: { id: node.data.id, degree: degrees[i] },
+                        position: { x: node.position!.x, y: node.position!.y },
+                    })),
+                    // Prefix edge ids: cytoscape shares one id space across
+                    // nodes and edges
+                    ...snapshot.edges.map(({ data }) => ({
+                        group: 'edges' as const,
+                        data: { id: `e:${data.id}`, source: data.source, target: data.target },
+                    })),
+                ]);
             });
+            cy.style(buildStylesheet(displayRef.current, degreeRangeRef.current));
 
-            cy.fit();
+            cyNodesRef.current = layout.nodeList.map((node) => cy.getElementById(node.id));
+            indexByIdRef.current = new Map(layout.nodeList.map((node, i) => [node.id, i]));
+            grabbedRef.current.clear();
+            selectedIndexRef.current = null;
+            historyRef.current = [];
+
+            setCounts({ nodes: snapshot.nodes.length, edges: snapshot.edges.length });
+            fit();
+            publish('idle');
+        },
+        [fit, publish]
+    );
+
+    /*
+        CYTOSCAPE SETUP
+    */
+    useEffect(() => {
+        if (!containerRef.current) return;
+
+        const cy = cytoscape({
+            container: containerRef.current,
+            layout: { name: 'preset' },
+            minZoom: 0.02,
+            maxZoom: 6,
+            boxSelectionEnabled: false,
+            selectionType: 'single',
+        });
+        cyRef.current = cy;
+
+        const indexOf = (node: cytoscape.NodeSingular) => indexByIdRef.current.get(node.id());
+
+        // Dragging pins a node: the layout reads its position from the
+        // pointer instead of moving it
+        cy.on('grab', 'node', (e) => {
+            const i = indexOf(e.target);
+            if (i !== undefined) grabbedRef.current.add(i);
+        });
+        cy.on('drag', 'node', (e) => {
+            const i = indexOf(e.target);
+            const node = i !== undefined ? layoutRef.current?.nodeList[i] : undefined;
+            if (node) {
+                const { x, y } = e.target.position();
+                node.r = new Vec2D([x, y]);
+                node.v = new Vec2D();
+            }
+        });
+        cy.on('free', 'node', (e) => {
+            const i = indexOf(e.target);
+            if (i !== undefined) grabbedRef.current.delete(i);
+            layoutRef.current?.wake();
+        });
+
+        cy.on('resize', () => {
+            if (displayRef.current.autoFit) fit();
+        });
+
+        // Selecting a node highlights its neighborhood
+        cy.on('select', 'node', (e) => {
+            selectedIndexRef.current = indexOf(e.target) ?? null;
+            cy.batch(() => {
+                cy.elements().addClass('faded');
+                const hood = e.target.closedNeighborhood();
+                hood.removeClass('faded');
+                hood.edges().addClass('highlight');
+            });
+            setSelected(readSelected());
+        });
+        cy.on('unselect', 'node', () => {
+            selectedIndexRef.current = null;
+            cy.batch(() => cy.elements().removeClass('faded highlight'));
+            setSelected(null);
+        });
+
+        loadGraph('grid', 200);
+        setMode('running');
+
+        if (import.meta.env.DEV) {
+            (window as unknown as { cy?: cytoscape.Core }).cy = cy;
         }
-    }
 
-    const autoTick = () => {
-        setInterCode(setInterval(() => {
-            tick();
-        }, int));
-    }
+        return () => {
+            cy.destroy();
+            cyRef.current = null;
+        };
+        // Runs once; graph changes go through loadGraph
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
-    const endTick = () => {
-        if (interCode) {
-            clearTimeout(interCode);
-            setInterCode(null);
+    /*
+        PARAMETER SYNC
+    */
+    useEffect(() => {
+        const current = layoutRef.current;
+        if (!current) return;
+
+        // Switch algorithm mid-run, carrying positions and state across
+        const wantsBH = layoutParams.algorithm === 'bh';
+        if (wantsBH !== current instanceof BHLayout) {
+            const graph = current.snapshot();
+            const next = createLayout(graph, layoutParams);
+            next.copyStateFrom(current);
+            layoutRef.current = next;
+            return;
         }
-    }
 
-    const modeChange = (event: ChangeEvent<HTMLSelectElement>) => {
-        if (event.target.value !== mode) {
-            setMode(event.target.value as Mode);
-            setCy(null);
-        }
-    }
+        applyLayoutParams(current, layoutParams);
+        // A parameter change can un-converge the layout
+        current.wake();
+    }, [layoutParams]);
 
-    const fit = () => {
-        if (cy) {
-            cy.fit();
+    useEffect(() => {
+        cyRef.current?.style(buildStylesheet(display, degreeRangeRef.current));
+        if (display.autoFit) fit();
+    }, [display, fit]);
+
+    /*
+        SIMULATION LOOP
+    */
+    useEffect(() => {
+        if (mode === 'idle') return;
+
+        let raf = 0;
+        let lastFrame = 0;
+        const startIteration = layoutRef.current?.iteration ?? 0;
+
+        const stop = (status: SimStatus) => {
+            setMode('idle');
+            publish(status);
+            if (status !== 'idle') fit();
+        };
+
+        const frame = (t: number) => {
+            raf = requestAnimationFrame(frame);
+            const layout = layoutRef.current;
+            if (!layout) return;
+
+            const p = layoutParamsRef.current;
+            if (mode !== 'solving' && p.frameDelay > 0 && t - lastFrame < p.frameDelay) {
+                return;
+            }
+            lastFrame = t;
+
+            // Physics
+            const iterationsBefore = layout.iteration;
+            const start = performance.now();
+            let converged: boolean;
+            if (mode === 'solving') {
+                do {
+                    converged = layout.advanceBy(4);
+                } while (
+                    !converged &&
+                    performance.now() - start < SOLVE_BUDGET_MS &&
+                    layout.iteration - startIteration < p.maxIterations
+                );
+            } else {
+                converged = layout.advanceBy(p.stepsPerFrame);
+            }
+            const layoutMs = performance.now() - start;
+            const runIterations = layout.iteration - startIteration;
+
+            // Hold dragged nodes where the pointer has them
+            for (const i of grabbedRef.current) {
+                const { x, y } = cyNodesRef.current[i].position();
+                layout.nodeList[i].r = new Vec2D([x, y]);
+                layout.nodeList[i].v = new Vec2D();
+            }
+
+            // Render
+            const renderStart = performance.now();
+            syncPositions();
+            if (displayRef.current.autoFit) fit();
+            const perf = perfRef.current;
+            perf.simFrames++;
+            perf.layoutMs += layoutMs;
+            perf.renderMs += performance.now() - renderStart;
+            perf.iterations += layout.iteration - iterationsBefore;
+            recordEnergy();
+
+            // Stopping
+            if (mode === 'continuous') {
+                if (converged) layout.wake();
+            } else {
+                if (converged) return stop('converged');
+                if (runIterations >= p.maxIterations) return stop('limit');
+            }
+
+            publish(mode);
+        };
+
+        layoutRef.current?.wake();
+        raf = requestAnimationFrame(frame);
+        return () => cancelAnimationFrame(raf);
+    }, [mode, fit, publish, recordEnergy, syncPositions]);
+
+    /*
+        ACTIONS
+    */
+    /** Start a run of the given kind, switch to it, or stop it if it's active */
+    const toggleRun = useCallback(
+        (kind: RunMode) => {
+            const next: Mode = mode === kind ? 'idle' : kind;
+            setMode(next);
+            setStats((s) => ({ ...s, status: next }));
+        },
+        [mode]
+    );
+    const toggleAutoRun = useCallback(() => toggleRun('running'), [toggleRun]);
+    const toggleContinuous = useCallback(() => toggleRun('continuous'), [toggleRun]);
+
+    const stepOnce = useCallback(() => {
+        const layout = layoutRef.current;
+        if (!layout) return;
+        setMode('idle');
+        layout.wake();
+        layout.advanceBy(1);
+        syncPositions();
+        recordEnergy();
+        publish('idle');
+    }, [publish, recordEnergy, syncPositions]);
+
+    const solve = useCallback(() => setMode('solving'), []);
+
+    const kick = useCallback(() => {
+        const layout = layoutRef.current;
+        if (!layout) return;
+        const { kickStrength, restartOnKick } = layoutParamsRef.current;
+        // Also wakes the layout and resets its step size, so a run in
+        // progress carries on from the kicked positions
+        layout.randomKick(kickStrength * layout.spacing);
+        syncPositions();
+        if (displayRef.current.autoFit) fit();
+
+        if (mode === 'idle') {
+            if (restartOnKick) {
+                setMode('running');
+            } else {
+                publish('idle');
+            }
         }
-    }
+    }, [mode, fit, publish, syncPositions]);
+
+    const resetToGrid = useCallback(() => {
+        layoutRef.current?.initialize();
+        historyRef.current = [];
+        syncPositions();
+        fit();
+        publish('idle');
+        setMode('idle');
+    }, [fit, publish, syncPositions]);
+
+    const shuffle = useCallback(() => {
+        layoutRef.current?.randomize();
+        historyRef.current = [];
+        syncPositions();
+        fit();
+        publish('idle');
+    }, [fit, publish, syncPositions]);
+
+    const reheat = useCallback(() => {
+        const layout = layoutRef.current;
+        if (!layout) return;
+        layout.stepSize = layout.initStepSize;
+        layout.wake();
+        publish(mode);
+    }, [mode, publish]);
+
+    const updateLayout = useCallback(
+        (patch: Partial<LayoutParams>) => setLayoutParams((p) => ({ ...p, ...patch })),
+        []
+    );
+    const updateDisplay = useCallback(
+        (patch: Partial<DisplayParams>) => setDisplay((d) => ({ ...d, ...patch })),
+        []
+    );
+
+    const typeInfo = graphTypes.find((t) => t.value === graphType)!;
+    const nodeSpec: ParamSpec = {
+        label: 'Nodes',
+        min: 2,
+        max: typeInfo.maxNodes,
+        step: 1,
+        log: true,
+        hint: 'Number of nodes to generate',
+        format: (v) => v.toFixed(0),
+    };
+
+    const changeGraphType = (type: GraphType) => {
+        const max = graphTypes.find((t) => t.value === type)!.maxNodes;
+        setGraphType(type);
+        setNodeCount((n) => Math.min(n, max));
+    };
+
+    /*
+        KEYBOARD SHORTCUTS
+    */
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            const target = e.target as HTMLElement;
+            if (e.metaKey || e.ctrlKey || e.altKey) return;
+            // Text entry and selects own the keyboard. Sliders and toggles only
+            // use space and arrows, so other shortcuts still work after
+            // touching one.
+            const field = target.closest('input, select, textarea');
+            if (field) {
+                const type = field instanceof HTMLInputElement ? field.type : '';
+                const isControl = ['range', 'checkbox', 'radio', 'button'].includes(type);
+                if (!isControl || e.key === ' ' || e.key.startsWith('Arrow')) return;
+            }
+
+            const actions: Record<string, () => void> = {
+                ' ': toggleAutoRun,
+                c: toggleContinuous,
+                s: stepOnce,
+                Enter: solve,
+                k: kick,
+                f: fit,
+                g: resetToGrid,
+                r: shuffle,
+                h: reheat,
+                p: () => setPanelOpen((o) => !o),
+            };
+            const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+            if (action) {
+                // Don't let space/enter also activate a focused button
+                e.preventDefault();
+                action();
+            }
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [toggleAutoRun, toggleContinuous, stepOnce, solve, kick, fit, resetToGrid, shuffle, reheat]);
 
     return (
-        <>
-            <ButtonRow>
-                <HotBoibutton onClick={fit}>fit</HotBoibutton>
-                <HotBoibutton onClick={refreshClick}>refresh</HotBoibutton>
-                <label htmlFor="graphType">graph type</label>
-                <HotBoiSelect onChange={graphTypeChange} id="graphType">
-                    <option value="weakSparse">weakSparse</option>
-                    <option value="dense">dense</option>
-                    <option value="grid">grid</option>
-                    <option value="dandelion">dandelion</option>
-                    <option value="wagonWheel">wagonWheel</option>
-                </HotBoiSelect>
+        <Stage>
+            <Canvas ref={containerRef} />
 
-                {/* TICK */}
-                <HotBoiSelect onChange={modeChange} id="mode">
-                    <option value={Mode.AFD}>{Mode.AFD}</option>
-                    <option value={Mode.Tick}>{Mode.Tick}</option>
-                </HotBoiSelect>
-                {mode === Mode.Tick && 
-                    <>
-                        <HotBoibutton onClick={tick}>tick</HotBoibutton>
-                        {interCode === null ? <HotBoibutton onClick={autoTick}>Auto Tick</HotBoibutton> : <HotBoibutton onClick={endTick}>Stop Ticking</HotBoibutton>}
-                        <label ref={tickRef}>Tick: {iteration.current}</label>
-                        <HotBoibutton onClick={kick}>kick</HotBoibutton>
-                    </>
-                }
-                <HotBoiInput type='number' placeholder='tick length' value={int} onChange={e => setInt(e.target.valueAsNumber)}/>
-                <label htmlFor="numNodes"># nodes</label>
-                <HotBoiInput placeholder="# of nodes" type="number" value={numNodes} onChange={numNodesChange} title="Number of nodes in this graph" id="numNodes"/>
-                <label htmlFor="edgeLength">edge length</label>
-                <HotBoiInput placeholder="edge length" type="number" value={edgeLength} onChange={edgeLengthChange} title="Initial edge length of the graph" id="edgeLength"/>
-            </ButtonRow>
-            <Graph id='graph-target'>
-            </Graph>
-        </>
-    )
-}
+            <LeftColumn>
+                <Brand>
+                    <Title>
+                        <span className="logo">
+                            <SparkIcon />
+                        </span>
+                        <div>
+                            <h1>Force Layout Lab</h1>
+                            <p>Fruchterman–Reingold · Barnes–Hut</p>
+                        </div>
+                    </Title>
+
+                    <FieldLabel htmlFor="graph-type">Graph</FieldLabel>
+                    <Select
+                        id="graph-type"
+                        value={graphType}
+                        onChange={(e) => changeGraphType(e.target.value as GraphType)}
+                    >
+                        {graphTypes.map((t) => (
+                            <option key={t.value} value={t.value}>
+                                {t.label}
+                            </option>
+                        ))}
+                    </Select>
+                    <Slider spec={nodeSpec} value={nodeCount} onChange={setNodeCount} />
+                    <Button
+                        type="button"
+                        variant="primary"
+                        style={{ width: '100%' }}
+                        onClick={() => loadGraph(graphType, nodeCount)}
+                    >
+                        Generate graph
+                    </Button>
+                </Brand>
+                <PerfMeter counters={perfRef} />
+            </LeftColumn>
+
+            <Shortcuts aria-hidden="true">
+                <span><Kbd>Space</Kbd> run</span>
+                <span><Kbd>C</Kbd> run ∞</span>
+                <span><Kbd>S</Kbd> step</span>
+                <span><Kbd>Enter</Kbd> solve</span>
+                <span><Kbd>K</Kbd> kick</span>
+                <span><Kbd>H</Kbd> reheat</span>
+                <span><Kbd>F</Kbd> fit</span>
+                <span><Kbd>P</Kbd> panel</span>
+            </Shortcuts>
+
+            <StatsHud
+                stats={stats}
+                history={history}
+                nodes={counts.nodes}
+                edges={counts.edges}
+                selected={selected}
+            />
+
+            <Dock role="toolbar" aria-label="Playback">
+                <IconButton type="button" onClick={resetToGrid} title="Reset to grid (G)" aria-label="Reset to grid">
+                    <GridIcon />
+                </IconButton>
+                <IconButton type="button" onClick={shuffle} title="Random positions (R)" aria-label="Random positions">
+                    <ShuffleIcon />
+                </IconButton>
+                <IconButton type="button" onClick={stepOnce} title="Single iteration (S)" aria-label="Single iteration">
+                    <StepIcon />
+                </IconButton>
+                <PlayGroup>
+                    <PlayButton
+                        type="button"
+                        playing={mode === 'running'}
+                        onClick={toggleAutoRun}
+                        title={
+                            mode === 'running'
+                                ? 'Pause (Space)'
+                                : 'Run until converged (Space)\nStops by itself on convergence or max iterations'
+                        }
+                        aria-label={mode === 'running' ? 'Pause' : 'Run until converged'}
+                        aria-pressed={mode === 'running'}
+                    >
+                        {mode === 'running' ? <PauseIcon /> : <PlayIcon />}
+                        <AutoStopBadge aria-hidden="true">
+                            <CheckIcon />
+                        </AutoStopBadge>
+                    </PlayButton>
+                    <LoopButton
+                        type="button"
+                        playing={mode === 'continuous'}
+                        onClick={toggleContinuous}
+                        title={
+                            mode === 'continuous'
+                                ? 'Pause (C)'
+                                : 'Run continuously (C)\nKeeps going until you stop it'
+                        }
+                        aria-label={mode === 'continuous' ? 'Pause' : 'Run continuously'}
+                        aria-pressed={mode === 'continuous'}
+                    >
+                        {mode === 'continuous' ? <PauseIcon /> : <InfinityIcon />}
+                    </LoopButton>
+                </PlayGroup>
+                <IconButton
+                    type="button"
+                    onClick={solve}
+                    active={mode === 'solving'}
+                    title="Fast-forward to convergence (Enter)"
+                    aria-label="Solve"
+                >
+                    <FastForwardIcon />
+                </IconButton>
+                <IconButton type="button" onClick={kick} title="Random kick (K)" aria-label="Kick">
+                    <ZapIcon />
+                </IconButton>
+                <IconButton type="button" onClick={fit} title="Fit to view (F)" aria-label="Fit to view">
+                    <FitIcon />
+                </IconButton>
+                <Divider />
+                <IconButton
+                    type="button"
+                    onClick={() => setPanelOpen((o) => !o)}
+                    active={panelOpen}
+                    title="Toggle parameters (P)"
+                    aria-label="Toggle parameters panel"
+                    aria-pressed={panelOpen}
+                >
+                    <PanelIcon />
+                </IconButton>
+            </Dock>
+
+            {panelOpen && (
+                <ControlPanel
+                    layout={layoutParams}
+                    display={display}
+                    onLayoutChange={updateLayout}
+                    onDisplayChange={updateDisplay}
+                    onReheat={reheat}
+                />
+            )}
+        </Stage>
+    );
+};
 
 export default GraphVisualizer;

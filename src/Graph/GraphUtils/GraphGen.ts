@@ -107,7 +107,6 @@ export class GraphGen {
                         const edge = Graph.edge(edgeName(node.data.id, leftNode.data.id), node.data.id, leftNode.data.id);
                         graph.addEdge(edge);
                     }
-                    console.log(`Added node`)
                 }
             }
         }
