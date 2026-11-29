@@ -3,6 +3,7 @@ import { useEffect, useState, type RefObject } from 'react';
 import { colors, fonts, glass } from '../../UI/theme';
 import { ChevronIcon, GaugeIcon } from '../../UI/icons';
 import { resetPerfCounters, type PerfCounters } from './perf';
+import type { SimPerf, Transport } from '../Simulation/protocol';
 
 const SAMPLE_MS = 500;
 const HISTORY = 48;
@@ -11,10 +12,8 @@ interface PerfSnapshot {
     fps: number;
     frameAvg: number;
     frameWorst: number;
-    /** null when the simulation didn't run during the sample */
-    layoutMs: number | null;
+    /** Time to read and push positions, per frame */
     renderMs: number | null;
-    itersPerSec: number;
     heapMb: number | null;
 }
 
@@ -67,8 +66,8 @@ const Bars = styled.div`
     display: flex;
     align-items: flex-end;
     gap: 2px;
-    height: 30px;
-    margin: 12px 0 10px;
+    height: 22px;
+    margin: 10px 0 8px;
 
     span {
         flex: 1;
@@ -102,6 +101,33 @@ const Metrics = styled.dl`
     }
 `;
 
+const SimHeading = styled.div`
+    display: flex;
+    justify-content: space-between;
+    margin: 10px 0 6px;
+    padding-top: 8px;
+    border-top: 1px solid ${colors.line};
+    font-size: 10px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: ${colors.faint};
+
+    span:last-of-type {
+        text-transform: none;
+        letter-spacing: 0;
+        font-family: ${fonts.mono};
+    }
+`;
+
+const transportLabel: Record<Transport, string> = {
+    main: 'main thread',
+    message: 'worker · postMessage',
+    shared: 'worker · shared memory',
+};
+
+/** A report older than this belongs to a run that has ended */
+const SIM_STALE_MS = 1500;
+
 const fpsTone = (fps: number) =>
     fps >= 55 ? colors.success : fps >= 30 ? colors.warning : colors.danger;
 
@@ -118,11 +144,15 @@ const readHeapMb = (): number | null => {
 
 interface Props {
     counters: RefObject<PerfCounters>;
+    /** Latest report from the simulation, measured where it runs */
+    simPerf: RefObject<SimPerf | null>;
 }
 
-export function PerfMeter({ counters }: Props) {
+export function PerfMeter({ counters, simPerf }: Props) {
     const [open, setOpen] = useState(true);
     const [snapshot, setSnapshot] = useState<PerfSnapshot | null>(null);
+    // The latest simulation report, and whether it belongs to a run in progress (or just ended)
+    const [sim, setSim] = useState<{ perf: SimPerf; live: boolean } | null>(null);
     const [history, setHistory] = useState<number[]>([]);
 
     useEffect(() => {
@@ -131,6 +161,8 @@ export function PerfMeter({ counters }: Props) {
         let worst = 0;
         let last = performance.now();
         let windowStart = last;
+        let lastReport: SimPerf | null = null;
+        let lastReportAt = -Infinity;
 
         const tick = (now: number) => {
             raf = requestAnimationFrame(tick);
@@ -148,11 +180,15 @@ export function PerfMeter({ counters }: Props) {
                 fps,
                 frameAvg: elapsed / frames,
                 frameWorst: worst,
-                layoutMs: c.simFrames ? c.layoutMs / c.simFrames : null,
-                renderMs: c.simFrames ? c.renderMs / c.simFrames : null,
-                itersPerSec: (c.iterations * 1000) / elapsed,
+                renderMs: c.frames ? c.renderMs / c.frames : null,
                 heapMb: readHeapMb(),
             });
+            const report = simPerf.current;
+            if (report !== lastReport) {
+                lastReport = report;
+                lastReportAt = now;
+            }
+            setSim(report ? { perf: report, live: now - lastReportAt < SIM_STALE_MS } : null);
             setHistory((h) => [...h.slice(-(HISTORY - 1)), fps]);
 
             resetPerfCounters(c);
@@ -163,9 +199,10 @@ export function PerfMeter({ counters }: Props) {
 
         raf = requestAnimationFrame(tick);
         return () => cancelAnimationFrame(raf);
-    }, [counters]);
+    }, [counters, simPerf]);
 
     const fps = snapshot?.fps ?? 0;
+    const live = sim?.live ? sim.perf : null;
     // Scale bars to the display's refresh rate (e.g. 60 or 120 Hz)
     const scale = Math.max(60, ...history);
 
@@ -207,19 +244,38 @@ export function PerfMeter({ counters }: Props) {
                             <dt>Worst</dt>
                             <dd>{ms(snapshot?.frameWorst ?? null)}</dd>
                         </div>
-                        <div title="Layout iterations completed per second">
-                            <dt>Iter/s</dt>
-                            <dd>{snapshot ? compact(snapshot.itersPerSec) : '—'}</dd>
-                        </div>
-                        <div title="Time spent in layout iterations per frame">
-                            <dt>Layout</dt>
-                            <dd>{ms(snapshot?.layoutMs ?? null)}</dd>
-                        </div>
-                        <div title="Time spent pushing node positions to the renderer per frame">
-                            <dt>Render</dt>
+                        <div title="Time spent reading positions and pushing them to the renderer, per frame">
+                            <dt>Draw</dt>
                             <dd>{ms(snapshot?.renderMs ?? null)}</dd>
                         </div>
-                        <div title="JavaScript heap in use (Chromium only)">
+                    </Metrics>
+
+                    <SimHeading title="Measured where the simulation runs, independent of the frame rate">
+                        <span>Simulation</span>
+                        <span>{sim ? transportLabel[sim.perf.transport] : '—'}</span>
+                    </SimHeading>
+                    <Metrics>
+                        <div title="Layout iterations completed per second">
+                            <dt>Iter/s</dt>
+                            <dd>{live ? compact(live.iterationsPerSecond) : '—'}</dd>
+                        </div>
+                        <div title="Layout time per iteration">
+                            <dt>Per iter</dt>
+                            <dd>{live && live.iterations > 0 ? ms(live.msPerIteration) : '—'}</dd>
+                        </div>
+                        <div title="Share of time the simulation spent working (layout, metrics, scores, publishing)">
+                            <dt>Busy</dt>
+                            <dd>{live ? `${Math.round(live.busy * 100)}%` : '—'}</dd>
+                        </div>
+                        <div title="Metrics and node scores, per second of simulation">
+                            <dt>Metrics</dt>
+                            <dd>{live ? ms(((live.metricsMs + live.scoresMs) * 1000) / live.windowMs) : '—'}</dd>
+                        </div>
+                        <div title="Handing positions to the UI (copying, posting, shared writes), per second">
+                            <dt>Publish</dt>
+                            <dd>{live ? ms((live.publishMs * 1000) / live.windowMs) : '—'}</dd>
+                        </div>
+                        <div title="JavaScript heap in use on this thread (Chromium only)">
                             <dt>Heap</dt>
                             <dd>{snapshot?.heapMb != null ? `${snapshot.heapMb.toFixed(0)} MB` : '—'}</dd>
                         </div>

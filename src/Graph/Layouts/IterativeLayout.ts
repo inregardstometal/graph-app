@@ -22,6 +22,26 @@ export interface NodeForceSignals {
 }
 
 /**
+ * Wall-clock cost of a layout's iterations, measured by the layout itself so
+ * it doesn't depend on how often (or on which thread) it is driven.
+ */
+export interface LayoutTiming {
+    /** Iterations measured since the last reset */
+    readonly iterations: number;
+    /** Time spent in those iterations */
+    readonly totalMs: number;
+    /** The most recent batch (one advanceBy / advanceWithin call) */
+    readonly lastBatchIterations: number;
+    readonly lastBatchMs: number;
+}
+
+/** Outcome of a time-boxed batch of iterations */
+export interface BatchResult {
+    readonly iterations: number;
+    readonly converged: boolean;
+}
+
+/**
  * A layout that improves positions one iteration at a time, so it can be
  * animated, paused, and nudged while it runs. This is everything an
  * interactive viewer needs, whatever the algorithm.
@@ -57,6 +77,17 @@ export interface IterativeLayout {
      * @returns whether the layout has converged
      */
     advanceBy(iterations: number): boolean;
+    /**
+     * Run iterations until `maxIterations` are done, the layout converges, or
+     * `budgetMs` of wall-clock time has passed (checked between iterations,
+     * so a batch overruns by at most one iteration). For driving a layout
+     * from a scheduler without blocking its thread for too long.
+     */
+    advanceWithin(maxIterations: number, budgetMs: number): BatchResult;
+    /** Time spent iterating, measured by the layout */
+    readonly timing: LayoutTiming;
+    /** Start timing afresh */
+    resetTiming(): void;
     compute(): Graph;
     step(): Graph;
     /** The graph with each node at its current position */
@@ -174,15 +205,36 @@ export abstract class BaseIterativeLayout extends GraphLayout implements Iterati
      * @returns whether the layout has converged
      */
     public advanceBy(iterations: number): boolean {
+        return this.advanceWithin(iterations, Infinity).converged;
+    }
+
+    public advanceWithin(maxIterations: number, budgetMs: number): BatchResult {
         if (!this._initialized) {
             this.initialize();
         }
-        for (let i = 0; i < iterations; i++) {
-            if (this.advance()) {
-                return true;
-            }
+        const start = performance.now();
+        const deadline = start + budgetMs;
+        let done = 0;
+        let converged = false;
+        while (done < maxIterations) {
+            converged = this.advance();
+            done++;
+            if (converged || performance.now() >= deadline) break;
         }
-        return false;
+        const ms = performance.now() - start;
+        this._timing.iterations += done;
+        this._timing.totalMs += ms;
+        this._timing.lastBatchIterations = done;
+        this._timing.lastBatchMs = ms;
+        return { iterations: done, converged };
+    }
+
+    protected _timing = { iterations: 0, totalMs: 0, lastBatchIterations: 0, lastBatchMs: 0 };
+    get timing(): LayoutTiming {
+        return this._timing;
+    }
+    public resetTiming(): void {
+        this._timing = { iterations: 0, totalMs: 0, lastBatchIterations: 0, lastBatchMs: 0 };
     }
 
     public snapshot(): Graph {

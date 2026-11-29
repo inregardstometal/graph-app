@@ -17,6 +17,9 @@ import {
     type TargetingKind,
 } from '../params';
 import type { MonteCarloMove } from 'Graph';
+import { rendererOptions } from '../Rendering/createView';
+import type { RendererKind } from '../Rendering/GraphView';
+import type { Transport } from '../Simulation/protocol';
 import { NodeColoringSection, type ScoreLegend } from './NodeColoringSection';
 
 const Panel = styled.aside`
@@ -129,6 +132,24 @@ const targetingOptions: { value: TargetingKind; label: string; hint: string }[] 
     { value: 'random', label: 'Random (baseline)', hint: 'Any node, uniformly. For comparison.' },
 ];
 
+const transportOptions: { value: Transport; label: string; hint: string }[] = [
+    {
+        value: 'shared',
+        label: 'Worker · shared memory',
+        hint: 'Layout and metrics run in a worker; positions are shared through a SharedArrayBuffer, so the UI reads them without any messages.',
+    },
+    {
+        value: 'message',
+        label: 'Worker · postMessage',
+        hint: 'Layout and metrics run in a worker; positions are copied into messages.',
+    },
+    {
+        value: 'main',
+        label: 'Main thread',
+        hint: 'Layout and metrics share the UI thread with rendering, in short time slices.',
+    },
+];
+
 const moveOptions: { value: MonteCarloMove; label: string }[] = [
     { value: 'mixed', label: 'Jitter or mirror' },
     { value: 'jitter', label: 'Jitter' },
@@ -146,6 +167,10 @@ interface Props {
     onMetricSettingsChange: (patch: Partial<MetricSettings>) => void;
     onComputeMetric: (id?: string) => void;
     scoreLegend: ScoreLegend | null;
+    transport: Transport;
+    /** Whether the page is cross-origin isolated, which shared memory needs */
+    sharedAvailable: boolean;
+    onTransportChange: (transport: Transport) => void;
 }
 
 type Tab = 'parameters' | 'metrics';
@@ -166,9 +191,13 @@ function ControlPanelImpl({
     onMetricSettingsChange,
     onComputeMetric,
     scoreLegend,
+    transport,
+    sharedAvailable,
+    onTransportChange,
 }: Props) {
     const [tab, setTab] = useState<Tab>('parameters');
     const algorithm = algorithmOptions.find((o) => o.value === layout.algorithm)!;
+    const renderer = rendererOptions.find((o) => o.value === display.renderer)!;
     const spectral = layout.algorithm === 'spectral';
     const frFamily = layout.algorithm === 'bh' || layout.algorithm === 'fr' || layout.algorithm === 'mc';
 
@@ -328,6 +357,23 @@ function ControlPanelImpl({
                         </Section>
 
                         <Section title="Simulation">
+                            <FieldLabel htmlFor="transport">Run on</FieldLabel>
+                            <Select
+                                id="transport"
+                                value={transport}
+                                onChange={(e) => onTransportChange(e.target.value as Transport)}
+                            >
+                                {transportOptions.map((o) => (
+                                    <option key={o.value} value={o.value} disabled={o.value === 'shared' && !sharedAvailable}>
+                                        {o.label}
+                                        {o.value === 'shared' && !sharedAvailable ? ' (needs cross-origin isolation)' : ''}
+                                    </option>
+                                ))}
+                            </Select>
+                            <Hint>
+                                {transportOptions.find((o) => o.value === transport)?.hint} Switching restarts the
+                                layout from the current positions.
+                            </Hint>
                             {layoutSlider('stepsPerFrame')}
                             {layoutSlider('kickStrength')}
                             <Toggle
@@ -340,7 +386,20 @@ function ControlPanelImpl({
 
                         <NodeColoringSection display={display} legend={scoreLegend} onDisplayChange={onDisplayChange} />
 
-                        <Section title="Display" defaultOpen={false}>
+                        <Section title="Display" defaultOpen={false} aside={renderer.label.split(' (')[0]}>
+                            <FieldLabel htmlFor="renderer">Renderer</FieldLabel>
+                            <Select
+                                id="renderer"
+                                value={display.renderer}
+                                onChange={(e) => onDisplayChange({ renderer: e.target.value as RendererKind })}
+                            >
+                                {rendererOptions.map((o) => (
+                                    <option key={o.value} value={o.value}>
+                                        {o.label}
+                                    </option>
+                                ))}
+                            </Select>
+                            <Hint>{renderer.hint} Compare them in the performance panel (render time per frame).</Hint>
                             {displaySlider('nodeSize')}
                             {displaySlider('edgeOpacity')}
                             <Toggle

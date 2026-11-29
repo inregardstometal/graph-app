@@ -1,5 +1,3 @@
-import type { Vec2D } from 'Utils';
-
 /** Speeds the slider snaps to, as multiples of the normal rate */
 export const speedStops = [0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1, 1.5, 2, 4, 8] as const;
 
@@ -21,71 +19,74 @@ export const stepSpeed = (speed: number, direction: 1 | -1) =>
     speedStops[Math.min(speedStops.length - 1, Math.max(0, nearestStop(speed) + direction))];
 
 /**
- * Turns a playback speed into whole iterations per frame. Fractional
- * iterations carry over, so 0.25× runs one iteration every four frames, and
- * `fraction` says how far the display is between the last iteration and the
- * next one.
+ * Iterations per second at a playback speed. 1× matches the old per-frame
+ * behaviour on a 60 Hz display: `iterationsPerFrame` iterations every frame.
  */
-export class PlaybackClock {
-    private carry = 0;
-
-    /**
-     * Advance one frame.
-     * @param iterationsPerFrame iterations per frame at normal speed
-     * @returns the number of iterations due this frame
-     */
-    tick(iterationsPerFrame: number, speed: number): number {
-        this.carry += iterationsPerFrame * speed;
-        // Tolerance so e.g. 10 × 0.1 counts as one whole iteration
-        const due = Math.floor(this.carry + 1e-9);
-        this.carry = Math.max(0, this.carry - due);
-        return due;
-    }
-
-    /** Progress towards the next iteration, in [0, 1) */
-    get fraction(): number {
-        return this.carry;
-    }
-
-    reset(): void {
-        this.carry = 0;
-    }
-}
+export const REFERENCE_FPS = 60;
+export const playbackRate = (speed: number, iterationsPerFrame: number) =>
+    speed * iterationsPerFrame * REFERENCE_FPS;
 
 /**
- * Keeps the positions from before the most recent iteration, so the renderer
- * can draw nodes part of the way between iterations. Drawing lags the
- * simulation by up to one iteration, which is what lets slow motion move
- * smoothly instead of jumping once per iteration.
+ * Smooths positions that arrive at irregular moments (from a simulation
+ * running on its own schedule) into steady motion.
+ *
+ * Each new snapshot starts a glide from whatever is on screen now to the new
+ * positions, lasting about as long as the typical gap between snapshots. So
+ * motion stays continuous whether snapshots come 200 times a second or once
+ * every half second (slow motion), at the cost of showing the layout up to
+ * one gap late. Jumps (a kick, a reset) are shown at once.
  */
-export class PositionInterpolator {
-    private prev = new Float64Array(0);
+export class SnapshotInterpolator {
+    private from = new Float64Array(0);
+    private to = new Float64Array(0);
+    private start = 0;
+    private duration = 0;
+    private lastArrival = -Infinity;
+    /** Smoothed gap between snapshots */
+    private gap = 0;
 
-    /** Remember the current positions as the start of the next interpolation */
-    capture(nodes: readonly { r: Vec2D }[]): void {
-        if (this.prev.length !== nodes.length * 2) this.prev = new Float64Array(nodes.length * 2);
-        for (let i = 0; i < nodes.length; i++) {
-            this.prev[2 * i] = nodes[i].r.x;
-            this.prev[2 * i + 1] = nodes[i].r.y;
+    /** Longest glide: beyond this, a pause between snapshots is a pause, not slow motion */
+    static readonly MAX_GLIDE_MS = 600;
+
+    get size() {
+        return this.to.length;
+    }
+
+    /** Take a new snapshot; `snap` shows it without gliding */
+    push(positions: Float64Array, snap: boolean, now: number): void {
+        if (snap || positions.length !== this.to.length) {
+            this.from = Float64Array.from(positions);
+            this.to = Float64Array.from(positions);
+            this.duration = 0;
+            this.lastArrival = now;
+            return;
         }
+        const interval = now - this.lastArrival;
+        this.lastArrival = now;
+        if (interval < SnapshotInterpolator.MAX_GLIDE_MS) {
+            this.gap = this.gap === 0 ? interval : this.gap * 0.7 + interval * 0.3;
+        }
+        // Start from what is on screen, so a snapshot arriving mid-glide doesn't jump
+        this.sample(now, this.from);
+        this.to.set(positions);
+        this.start = now;
+        this.duration = Math.min(this.gap, SnapshotInterpolator.MAX_GLIDE_MS);
     }
 
-    /** Pin one node's start position, e.g. while it is being dragged */
-    hold(index: number, x: number, y: number): void {
-        if (2 * index + 1 >= this.prev.length) return;
-        this.prev[2 * index] = x;
-        this.prev[2 * index + 1] = y;
+    /** Positions to draw at time `now` */
+    sample(now: number, out: Float64Array): void {
+        const t = this.duration > 0 ? Math.min(1, (now - this.start) / this.duration) : 1;
+        const { from, to } = this;
+        const n = Math.min(out.length, to.length);
+        if (t >= 1) {
+            out.set(n === to.length ? to : to.subarray(0, n));
+            return;
+        }
+        for (let i = 0; i < n; i++) out[i] = from[i] + (to[i] - from[i]) * t;
     }
 
-    /**
-     * Position of node `index`, `alpha` of the way from its captured position
-     * to its current one. Falls back to the current position when nothing
-     * matching has been captured (e.g. a new graph).
-     */
-    at(index: number, current: Vec2D, alpha: number, count: number): { x: number; y: number } {
-        if (alpha >= 1 || this.prev.length !== count * 2) return { x: current.x, y: current.y };
-        const px = this.prev[2 * index];
-        const py = this.prev[2 * index + 1];
-        return { x: px + (current.x - px) * alpha, y: py + (current.y - py) * alpha };
+    /** Whether a glide is still in progress */
+    moving(now: number): boolean {
+        return this.duration > 0 && now - this.start < this.duration;
     }
 }

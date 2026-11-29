@@ -1,71 +1,71 @@
-import { Vec2D } from 'Utils';
-import {
-    PlaybackClock,
-    PositionInterpolator,
-    formatSpeed,
-    nearestStop,
-    speedStops,
-    stepSpeed,
-} from './playback';
+import { SnapshotInterpolator, formatSpeed, nearestStop, playbackRate, speedStops, stepSpeed } from './playback';
 
-describe('PlaybackClock', () => {
-    it('runs the normal number of iterations at 1×', () => {
-        const clock = new PlaybackClock();
-        for (let f = 0; f < 10; f++) expect(clock.tick(3, 1)).toBe(3);
-        expect(clock.fraction).toBe(0);
-    });
+const xy = (...values: number[]) => Float64Array.from(values);
 
-    it('spreads slow speeds over several frames', () => {
-        const clock = new PlaybackClock();
-        const due = Array.from({ length: 8 }, () => clock.tick(1, 0.25));
-        expect(due).toEqual([0, 0, 0, 1, 0, 0, 0, 1]);
-    });
-
-    it('reports progress towards the next iteration', () => {
-        const clock = new PlaybackClock();
-        const fractions = Array.from({ length: 4 }, () => (clock.tick(1, 0.25), clock.fraction));
-        expect(fractions).toEqual([0.25, 0.5, 0.75, 0]);
-    });
-
-    it('keeps the long-run rate exact despite floating point', () => {
-        const clock = new PlaybackClock();
-        let total = 0;
-        for (let f = 0; f < 1000; f++) total += clock.tick(2, 0.1);
-        expect(total).toBe(200);
-    });
-
-    it('handles fractional fast speeds', () => {
-        const clock = new PlaybackClock();
-        let total = 0;
-        for (let f = 0; f < 100; f++) total += clock.tick(2, 1.5);
-        expect(total).toBe(300);
+describe('playbackRate', () => {
+    it('matches the per-frame rate on a 60 Hz display at 1×', () => {
+        expect(playbackRate(1, 2)).toBe(120);
+        expect(playbackRate(0.25, 2)).toBe(30);
     });
 });
 
-describe('PositionInterpolator', () => {
-    const nodes = [{ r: new Vec2D([0, 0]) }, { r: new Vec2D([10, 20]) }];
-
-    it('interpolates from the captured positions to the current ones', () => {
-        const interp = new PositionInterpolator();
-        interp.capture(nodes);
-        const moved = [new Vec2D([4, 8]), new Vec2D([10, 0])];
-        expect(interp.at(0, moved[0], 0, 2)).toEqual({ x: 0, y: 0 });
-        expect(interp.at(0, moved[0], 0.5, 2)).toEqual({ x: 2, y: 4 });
-        expect(interp.at(1, moved[1], 0.25, 2)).toEqual({ x: 10, y: 15 });
-        expect(interp.at(1, moved[1], 1, 2)).toEqual({ x: 10, y: 0 });
+describe('SnapshotInterpolator', () => {
+    it('shows the first snapshot as is', () => {
+        const interp = new SnapshotInterpolator();
+        interp.push(xy(1, 2), false, 0);
+        const out = new Float64Array(2);
+        interp.sample(0, out);
+        expect(Array.from(out)).toEqual([1, 2]);
     });
 
-    it('uses current positions when the node count changed', () => {
-        const interp = new PositionInterpolator();
-        interp.capture(nodes);
-        expect(interp.at(0, new Vec2D([5, 5]), 0, 3)).toEqual({ x: 5, y: 5 });
+    it('glides to each new snapshot over the typical gap between snapshots', () => {
+        const interp = new SnapshotInterpolator();
+        const out = new Float64Array(2);
+        interp.push(xy(0, 0), true, 0);
+        // Snapshots every 100 ms
+        interp.push(xy(10, 0), false, 100);
+        interp.sample(100, out);
+        expect(out[0]).toBe(0);
+        interp.sample(150, out);
+        expect(out[0]).toBeCloseTo(5, 9);
+        interp.sample(200, out);
+        expect(out[0]).toBe(10);
+        expect(interp.moving(250)).toBe(false);
     });
 
-    it('holds a dragged node in place', () => {
-        const interp = new PositionInterpolator();
-        interp.capture(nodes);
-        interp.hold(0, 7, 7);
-        expect(interp.at(0, new Vec2D([7, 7]), 0.3, 2)).toEqual({ x: 7, y: 7 });
+    it('stays continuous when a snapshot arrives mid-glide', () => {
+        const interp = new SnapshotInterpolator();
+        const out = new Float64Array(2);
+        interp.push(xy(0, 0), true, 0);
+        interp.push(xy(10, 0), false, 100);
+        interp.sample(150, out);
+        const before = out[0];
+        interp.push(xy(20, 0), false, 150);
+        interp.sample(150, out);
+        expect(out[0]).toBeCloseTo(before, 9);
+    });
+
+    it('jumps straight to a snap, or to a snapshot of a different size', () => {
+        const interp = new SnapshotInterpolator();
+        const out = new Float64Array(2);
+        interp.push(xy(0, 0), true, 0);
+        interp.push(xy(10, 0), false, 100);
+        interp.push(xy(50, 50), true, 120);
+        interp.sample(120, out);
+        expect(Array.from(out)).toEqual([50, 50]);
+        interp.push(xy(1, 1, 2, 2), false, 130);
+        const wide = new Float64Array(4);
+        interp.sample(130, wide);
+        expect(Array.from(wide)).toEqual([1, 1, 2, 2]);
+    });
+
+    it('caps a glide, so a long pause is not mistaken for slow motion', () => {
+        const interp = new SnapshotInterpolator();
+        const out = new Float64Array(2);
+        interp.push(xy(0, 0), true, 0);
+        interp.push(xy(10, 0), false, 5000);
+        interp.sample(5000 + SnapshotInterpolator.MAX_GLIDE_MS, out);
+        expect(out[0]).toBe(10);
     });
 });
 

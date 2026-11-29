@@ -1,36 +1,31 @@
-import cytoscape from 'cytoscape';
 import styled from '@emotion/styled';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-    CompoundQualityMetric,
-    MonteCarloLayout,
-    indexEdges,
-    layoutMetrics,
-    qualityMetric,
-    type IndexedEdge,
-    type IterativeLayout,
-    type MetricResult,
-} from 'Graph';
-import { Vec2D } from 'Utils';
+import type { Graph } from 'Graph';
 import { colors, fonts, glass, radius, accentGradient } from '../UI/theme';
 import { Button, IconButton, Kbd, Select, Slider, type ParamSpec } from '../UI/controls';
 import { ControlPanel } from './Panel/ControlPanel';
-import type { MetricRecords } from './Panel/MetricsPanel';
-import {
-    defaultMetricSettings,
-    dueMetricIds,
-    liveMetricIds,
-    qualityFor,
-    type MetricSettings,
-} from './Panel/metricSchedule';
-import { StatsHud, type SelectedNode, type SimStats, type SimStatus } from './Overlays/StatsHud';
-import { coloringOption, computeNodeScores, isDynamicColoring, type NodeScores } from './Styling/nodeColoring';
+import { defaultMetricSettings, type MetricSettings } from './Panel/metricSchedule';
+import { StatsHud, type SelectedNode, type SimStats } from './Overlays/StatsHud';
+import { coloringOption, type NodeScores } from './Styling/nodeColoring';
 import type { ScoreLegend } from './Panel/NodeColoringSection';
-import { buildStylesheet } from './Styling/graphStyle';
+import { createView } from './Rendering/createView';
+import type { GraphView, RendererKind, ViewEvents, ViewGraph } from './Rendering/GraphView';
 import { PerfMeter } from './Overlays/PerfMeter';
 import { createPerfCounters } from './Overlays/perf';
 import { SpeedControl } from './Playback/SpeedControl';
-import { DEFAULT_SPEED, PlaybackClock, PositionInterpolator, stepSpeed } from './Playback/playback';
+import { DEFAULT_SPEED, SnapshotInterpolator, playbackRate, stepSpeed } from './Playback/playback';
+import { createSimulationClient, sharedMemoryAvailable, type SimulationClient } from './Simulation/SimulationClient';
+import type {
+    GraphSpec,
+    MetricRecords,
+    ScoreRequest,
+    SimCommand,
+    SimEvent,
+    SimMode,
+    SimPerf,
+    SimSnapshot,
+    Transport,
+} from './Simulation/protocol';
 import {
     CheckIcon,
     FastForwardIcon,
@@ -46,10 +41,6 @@ import {
     ZapIcon,
 } from '../UI/icons';
 import {
-    applyLayoutParams,
-    createLayout,
-    layoutMatches,
-    switchLayout,
     defaultDisplayParams,
     defaultLayoutParams,
     generateGraph,
@@ -277,21 +268,30 @@ const DOCK_INSET = 92;
 const FIT_MARGIN = 32;
 const MAX_FIT_ZOOM = 2;
 const HISTORY_LENGTH = 240;
-/** Node colors refresh at most this often, and less often if computing them is slow */
-const SCORE_MIN_INTERVAL_MS = 150;
-const SCORE_COST_MULTIPLIER = 8;
-/** Values kept for each metric's history chart */
-const METRIC_HISTORY = 120;
-/** Per-frame time budget while solving, leaving headroom for rendering */
-const SOLVE_BUDGET_MS = 14;
 
 /**
- * running: stops on convergence or max iterations
- * continuous: runs until stopped by the user
- * solving: fast-forwards to convergence
+ * A generated graph by node index, as the simulation and renderer see it:
+ * duplicate node ids and edges to unknown nodes dropped
  */
-type Mode = 'idle' | 'running' | 'continuous' | 'solving';
-type RunMode = 'running' | 'continuous';
+function graphSpecOf(graph: Graph): GraphSpec {
+    const ids: string[] = [];
+    const index = new Map<string, number>();
+    for (const node of graph.nodes) {
+        if (index.has(node.data.id)) continue;
+        index.set(node.data.id, ids.length);
+        ids.push(node.data.id);
+    }
+    const seen = new Set<string>();
+    const edges: { id: string; source: number; target: number }[] = [];
+    for (const { data } of graph.edges) {
+        const source = index.get(data.source);
+        const target = index.get(data.target);
+        if (source === undefined || target === undefined || seen.has(data.id)) continue;
+        seen.add(data.id);
+        edges.push({ id: data.id, source, target });
+    }
+    return { ids, edges };
+}
 
 const idleStats: SimStats = {
     status: 'idle',
@@ -311,55 +311,48 @@ const GraphVisualizer = () => {
     const [display, setDisplay] = useState<DisplayParams>(defaultDisplayParams);
     const [graphType, setGraphType] = useState<GraphType>('grid');
     const [nodeCount, setNodeCount] = useState(200);
-    const [mode, setMode] = useState<Mode>('idle');
+    // Mirrors the simulation's mode, as reported in its frames
+    const [mode, setMode] = useState<SimMode>('idle');
     const [stats, setStats] = useState<SimStats>(idleStats);
     const [history, setHistory] = useState<number[]>([]);
     const [counts, setCounts] = useState({ nodes: 0, edges: 0 });
     const [selected, setSelected] = useState<SelectedNode | null>(null);
     const [panelOpen, setPanelOpen] = useState(true);
+    const [speed, setSpeed] = useState(DEFAULT_SPEED);
+    const [transport, setTransport] = useState<Transport>(sharedMemoryAvailable() ? 'shared' : 'message');
+    const [metricSettings, setMetricSettings] = useState<MetricSettings>(defaultMetricSettings);
+    const [metricRecords, setMetricRecords] = useState<MetricRecords>({});
+    const [scoreLegend, setScoreLegend] = useState<ScoreLegend | null>(null);
 
     /*
-        REFS (mutable simulation state that shouldn't trigger renders)
+        REFS (state the render loop and event handlers read without re-rendering)
     */
     const containerRef = useRef<HTMLDivElement | null>(null);
-    const cyRef = useRef<cytoscape.Core | null>(null);
-    const layoutRef = useRef<IterativeLayout | null>(null);
-    // cytoscape nodes aligned by index with layout.nodeList
-    const cyNodesRef = useRef<cytoscape.NodeSingular[]>([]);
-    const indexByIdRef = useRef(new Map<string, number>());
-    const degreeRangeRef = useRef<[number, number]>([0, 0]);
+    const viewRef = useRef<GraphView | null>(null);
+    const clientRef = useRef<SimulationClient | null>(null);
+    // The graph as sent to the simulation and the renderer
+    const specRef = useRef<GraphSpec | null>(null);
+    const viewGraphRef = useRef<ViewGraph | null>(null);
+    const degreesRef = useRef<number[]>([]);
+    // Positions: as last read from the simulation, and as drawn
+    const readBufferRef = useRef(new Float64Array(0));
+    const drawnRef = useRef(new Float64Array(0));
+    const interpRef = useRef(new SnapshotInterpolator());
+    const lastReadRef = useRef({ version: -1, snapVersion: -1 });
     const grabbedRef = useRef(new Set<number>());
     const selectedIndexRef = useRef<number | null>(null);
     const historyRef = useRef<number[]>([]);
-    // Per-node scores for the current node coloring, when it's dynamic
+    const snapshotRef = useRef<SimSnapshot | null>(null);
     const nodeScoresRef = useRef<NodeScores | null>(null);
-    // When scores were last computed, and how long that took
-    const lastScoreAtRef = useRef(-Infinity);
-    const lastScoreMsRef = useRef(0);
+    const regionKeyRef = useRef('');
     const perfRef = useRef(createPerfCounters());
-    // Playback speed: whole iterations per frame, with drawing interpolated
-    // between iterations so slow motion stays smooth
-    const [speed, setSpeed] = useState(DEFAULT_SPEED);
-    const speedRef = useRef(speed);
-    const clockRef = useRef(new PlaybackClock());
-    const interpRef = useRef(new PositionInterpolator());
+    const simPerfRef = useRef<SimPerf | null>(null);
 
-    /*
-        METRICS
-    */
-    const [metricSettings, setMetricSettings] = useState<MetricSettings>(defaultMetricSettings);
-    const [metricRecords, setMetricRecords] = useState<MetricRecords>({});
-    const metricSettingsRef = useRef(metricSettings);
-    const metricRecordsRef = useRef<MetricRecords>({});
-    // Edges as index pairs into layout.nodeList, built once per graph
-    const edgePairsRef = useRef<IndexedEdge[]>([]);
-
-    useEffect(() => {
-        metricSettingsRef.current = metricSettings;
-    }, [metricSettings]);
     const layoutParamsRef = useRef(layoutParams);
     const displayRef = useRef(display);
-
+    const metricSettingsRef = useRef(metricSettings);
+    const speedRef = useRef(speed);
+    const modeRef = useRef(mode);
     useEffect(() => {
         layoutParamsRef.current = layoutParams;
     }, [layoutParams]);
@@ -367,41 +360,22 @@ const GraphVisualizer = () => {
         displayRef.current = display;
     }, [display]);
     useEffect(() => {
+        metricSettingsRef.current = metricSettings;
+    }, [metricSettings]);
+    useEffect(() => {
         speedRef.current = speed;
     }, [speed]);
+    useEffect(() => {
+        modeRef.current = mode;
+    }, [mode]);
+
+    const send = useCallback((command: SimCommand) => clientRef.current?.send(command), []);
+    const rateFor = (p: LayoutParams, s: number) => playbackRate(s, p.stepsPerFrame);
+    const scoreRequest = (d: DisplayParams): ScoreRequest => ({ coloring: d.colorBy, priorityCost: d.priorityCost });
 
     /*
         HELPERS
     */
-    /**
-     * Draw the layout's positions. With `alpha`, draw nodes that far between
-     * their positions before and after the last iteration (smooth playback).
-     * Without it, draw the current positions and restart interpolation from
-     * them, e.g. after a kick or a reset.
-     */
-    const syncPositions = useCallback((alpha?: number) => {
-        const cy = cyRef.current;
-        const layout = layoutRef.current;
-        if (!cy || !layout) return;
-
-        const nodes = layout.nodeList;
-        const cyNodes = cyNodesRef.current;
-        const grabbed = grabbedRef.current;
-        const interp = interpRef.current;
-        if (alpha === undefined) {
-            interp.capture(nodes);
-            clockRef.current.reset();
-        }
-        const t = alpha ?? 1;
-        cy.batch(() => {
-            for (let i = 0; i < nodes.length; i++) {
-                if (!grabbed.has(i)) {
-                    cyNodes[i].position(interp.at(i, nodes[i].r, t, nodes.length));
-                }
-            }
-        });
-    }, []);
-
     const panelOpenRef = useRef(panelOpen);
     useEffect(() => {
         panelOpenRef.current = panelOpen;
@@ -409,11 +383,10 @@ const GraphVisualizer = () => {
 
     /** Fit the graph into the area left uncovered by the floating panels */
     const fit = useCallback(() => {
-        const cy = cyRef.current;
-        if (!cy || cy.elements().empty()) return;
+        const view = viewRef.current;
+        if (!view) return;
 
-        const width = cy.width();
-        const height = cy.height();
+        const { width, height } = view.size();
         // Fall back to the full viewport when the panels leave too little room
         const left = width - 2 * PANEL_INSET > 240 ? PANEL_INSET : 0;
         const right = panelOpenRef.current && left ? PANEL_INSET : left ? 16 : 0;
@@ -423,20 +396,7 @@ const GraphVisualizer = () => {
             y1: 56 + FIT_MARGIN,
             y2: height - DOCK_INSET - FIT_MARGIN,
         };
-
-        const bb = cy.elements().boundingBox();
-        const zoom = Math.min(
-            MAX_FIT_ZOOM,
-            (area.x2 - area.x1) / Math.max(bb.w, 1),
-            (area.y2 - area.y1) / Math.max(bb.h, 1)
-        );
-        cy.viewport({
-            zoom,
-            pan: {
-                x: (area.x1 + area.x2) / 2 - zoom * (bb.x1 + bb.w / 2),
-                y: (area.y1 + area.y2) / 2 - zoom * (bb.y1 + bb.h / 2),
-            },
-        });
+        view.fit(area, MAX_FIT_ZOOM);
     }, []);
 
     // Re-fit into the space the panel frees up or takes away
@@ -446,518 +406,333 @@ const GraphVisualizer = () => {
 
     const readSelected = useCallback((): SelectedNode | null => {
         const index = selectedIndexRef.current;
-        const layout = layoutRef.current;
-        if (index === null || !layout) return null;
-        const node = layout.nodeList[index];
+        const spec = specRef.current;
+        if (index === null || !spec) return null;
+        const drawn = drawnRef.current;
         const scores = nodeScoresRef.current;
         return {
-            id: node.id,
-            degree: cyNodesRef.current[index].data('degree'),
-            x: node.r.x,
-            y: node.r.y,
+            id: spec.ids[index],
+            degree: degreesRef.current[index] ?? 0,
+            x: drawn[2 * index] ?? 0,
+            y: drawn[2 * index + 1] ?? 0,
             signal: scores
                 ? { label: coloringOption(displayRef.current.colorBy).label, value: scores.raw[index] }
                 : undefined,
         };
     }, []);
 
-    /** Publish layout state to the HUD */
-    const publish = useCallback(
-        (status: SimStatus) => {
-            const layout = layoutRef.current;
-            if (!layout) return;
-            setStats({
-                status,
-                iteration: layout.iteration,
-                energy: layout.energy,
-                stepSize: layout.stepSize,
-                stale: layout.staleIterations,
-                stalePatience: layout.maxStaleIterations,
-                details: layout.details,
-            });
-            setHistory(historyRef.current.slice());
-            setSelected(readSelected());
-        },
-        [readSelected]
-    );
-
-    const recordEnergy = useCallback(() => {
-        const energy = layoutRef.current?.energy ?? 0;
-        if (energy > 0) {
-            const h = historyRef.current;
-            h.push(Math.log10(energy));
-            if (h.length > HISTORY_LENGTH) h.shift();
-        }
-    }, []);
-
-    /**
-     * Recombine the overall quality from the latest result of each metric
-     * (computed on their own schedules), appending to its history if asked
-     */
-    const withQuality = useCallback((records: Record<string, MetricRecords[string]>, append: boolean) => {
-        const results: Record<string, MetricResult | undefined> = {};
-        for (const metric of layoutMetrics) results[metric.id] = records[metric.id]?.result;
-        const combined = qualityFor(metricSettingsRef.current).combine(results);
-        if (!combined) {
-            delete records[qualityMetric.id];
-            return records;
-        }
-        const result = CompoundQualityMetric.toResult(combined);
-        const previous = records[qualityMetric.id];
-        const history = previous?.history ?? [];
-        records[qualityMetric.id] = {
-            result,
-            iteration: layoutRef.current?.iteration ?? 0,
-            history: append ? [...history.slice(-(METRIC_HISTORY - 1)), result.value] : history.length > 0 ? [...history.slice(0, -1), result.value] : [result.value],
-        };
-        return records;
-    }, []);
-
-    /** Evaluate the given metrics (all by default) on the current positions */
-    const computeMetrics = useCallback(
-        (ids?: readonly string[]) => {
-            const layout = layoutRef.current;
-            if (!layout) return;
-
-            // The layout's live nodes satisfy the metric input directly
-            const input = { nodes: layout.nodeList, edges: edgePairsRef.current };
-            const records = { ...metricRecordsRef.current };
-            for (const metric of layoutMetrics) {
-                if (ids !== undefined && !ids.includes(metric.id)) continue;
-                const result = metric.evaluate(input);
-                const previous = records[metric.id]?.history ?? [];
-                records[metric.id] = {
-                    result,
-                    iteration: layout.iteration,
-                    history: [...previous.slice(-(METRIC_HISTORY - 1)), result.value],
-                };
-            }
-            metricRecordsRef.current = withQuality(records, true);
-            setMetricRecords(metricRecordsRef.current);
-        },
-        [withQuality]
-    );
-
-    const clearMetrics = useCallback(() => {
-        metricRecordsRef.current = {};
-        setMetricRecords({});
-    }, []);
-
     /*
-        MONTE CARLO REGION
+        SIMULATION EVENTS
     */
-    const regionKeyRef = useRef('');
-    /** Outline the region a Monte Carlo trial is perturbing */
-    const syncRegion = useCallback(() => {
-        const cy = cyRef.current;
-        const layout = layoutRef.current;
-        if (!cy) return;
-        const region = layout instanceof MonteCarloLayout ? layout.region : [];
-        const key = layout instanceof MonteCarloLayout ? `${layout.proposals}:${region.length}` : '';
-        if (key === regionKeyRef.current) return;
-        regionKeyRef.current = key;
-        const cyNodes = cyNodesRef.current;
-        cy.batch(() => {
-            cy.nodes('.mc-region').removeClass('mc-region');
-            for (const i of region) cyNodes[i]?.addClass('mc-region');
-        });
-    }, []);
-
-    /*
-        NODE COLORING
-    */
-    const [scoreLegend, setScoreLegend] = useState<ScoreLegend | null>(null);
-
-    /** Recompute per-node scores for the current coloring and push them to the renderer */
-    const refreshNodeScores = useCallback(() => {
-        const cy = cyRef.current;
-        const layout = layoutRef.current;
-        if (!cy || !layout) return;
-
-        const { colorBy, priorityCost } = displayRef.current;
-        const scores = isDynamicColoring(colorBy)
-            ? computeNodeScores(colorBy, priorityCost, layout, { nodes: layout.nodeList, edges: edgePairsRef.current })
-            : null;
-        nodeScoresRef.current = scores;
-        lastScoreAtRef.current = performance.now();
-        lastScoreMsRef.current = scores?.elapsedMs ?? 0;
-        if (!scores) {
-            setScoreLegend(null);
-            return;
-        }
-
-        const cyNodes = cyNodesRef.current;
-        cy.batch(() => {
-            for (let i = 0; i < cyNodes.length; i++) {
-                const heat = scores.heat[i];
-                cyNodes[i].data('score', Number.isNaN(heat) ? -1 : heat);
+    const handleEvent = useCallback(
+        (event: SimEvent) => {
+            switch (event.type) {
+                case 'frame': {
+                    const snapshot = event.snapshot;
+                    const previous = snapshotRef.current;
+                    snapshotRef.current = snapshot;
+                    if (snapshot.mode !== modeRef.current) {
+                        modeRef.current = snapshot.mode;
+                        setMode(snapshot.mode);
+                        // Frame the layout where a run came to rest
+                        const stopped = snapshot.status === 'converged' || snapshot.status === 'limit';
+                        if (stopped && displayRef.current.autoFit) fit();
+                    }
+                    if (snapshot.energy > 0 && snapshot.iteration !== previous?.iteration) {
+                        const h = historyRef.current;
+                        h.push(Math.log10(snapshot.energy));
+                        if (h.length > HISTORY_LENGTH) h.shift();
+                    }
+                    if (snapshot.regionKey !== regionKeyRef.current) {
+                        regionKeyRef.current = snapshot.regionKey;
+                        viewRef.current?.setRegion(snapshot.region);
+                    }
+                    setStats({
+                        status: snapshot.status,
+                        iteration: snapshot.iteration,
+                        energy: snapshot.energy,
+                        stepSize: snapshot.stepSize,
+                        stale: snapshot.stale,
+                        stalePatience: snapshot.stalePatience,
+                        details: snapshot.details,
+                    });
+                    setHistory(historyRef.current.slice());
+                    setSelected(readSelected());
+                    break;
+                }
+                case 'metrics':
+                    setMetricRecords(event.records);
+                    break;
+                case 'scores': {
+                    const scores = event.scores;
+                    nodeScoresRef.current = scores;
+                    viewRef.current?.setHeat(scores?.heat ?? null);
+                    setScoreLegend(scores ? { min: scores.min, max: scores.max, elapsedMs: scores.elapsedMs } : null);
+                    setSelected(readSelected());
+                    break;
+                }
+                case 'perf':
+                    simPerfRef.current = event.perf;
+                    break;
+                case 'error':
+                    console.error('Simulation error:', event.message);
+                    break;
             }
-        });
-        setScoreLegend({ min: scores.min, max: scores.max, elapsedMs: scores.elapsedMs });
-        setSelected(readSelected());
-    }, [readSelected]);
-
-    /** Refresh node scores if the coloring is dynamic and the throttle allows */
-    const maybeRefreshNodeScores = useCallback(() => {
-        if (!isDynamicColoring(displayRef.current.colorBy)) return;
-        const wait = Math.max(SCORE_MIN_INTERVAL_MS, lastScoreMsRef.current * SCORE_COST_MULTIPLIER);
-        if (performance.now() - lastScoreAtRef.current >= wait) {
-            refreshNodeScores();
-        }
-    }, [refreshNodeScores]);
-
-    /** Generate a new graph and load it into the layout and the renderer */
-    const loadGraph = useCallback(
-        (type: GraphType, n: number) => {
-            const cy = cyRef.current;
-            if (!cy) return;
-
-            const layout = createLayout(generateGraph(type, n), layoutParamsRef.current);
-            if (layout instanceof MonteCarloLayout) layout.objective = qualityFor(metricSettingsRef.current);
-            layout.initialize();
-            layoutRef.current = layout;
-
-            // Build elements from the layout's snapshot, which dedupes any
-            // repeated ids the generators produce
-            const snapshot = layout.snapshot();
-            const degree = new Map<string, number>();
-            for (const { data } of snapshot.edges) {
-                degree.set(data.source, (degree.get(data.source) ?? 0) + 1);
-                degree.set(data.target, (degree.get(data.target) ?? 0) + 1);
-            }
-            const degrees = snapshot.nodes.map((node) => degree.get(node.data.id) ?? 0);
-            degreeRangeRef.current = degrees.length
-                ? [Math.min(...degrees), Math.max(...degrees)]
-                : [0, 0];
-
-            cy.batch(() => {
-                cy.elements().remove();
-                cy.add([
-                    ...snapshot.nodes.map((node, i) => ({
-                        group: 'nodes' as const,
-                        data: { id: node.data.id, degree: degrees[i], score: 0 },
-                        position: { x: node.position!.x, y: node.position!.y },
-                    })),
-                    // Prefix edge ids: cytoscape shares one id space across
-                    // nodes and edges
-                    ...snapshot.edges.map(({ data }) => ({
-                        group: 'edges' as const,
-                        data: { id: `e:${data.id}`, source: data.source, target: data.target },
-                    })),
-                ]);
-            });
-            cy.style(buildStylesheet(displayRef.current, degreeRangeRef.current));
-
-            cyNodesRef.current = layout.nodeList.map((node) => cy.getElementById(node.id));
-            indexByIdRef.current = new Map(layout.nodeList.map((node, i) => [node.id, i]));
-            grabbedRef.current.clear();
-            selectedIndexRef.current = null;
-            historyRef.current = [];
-            edgePairsRef.current = indexEdges(
-                layout.nodeList.map((node) => node.id),
-                snapshot.edges.map((edge) => edge.data)
-            );
-            clearMetrics();
-            refreshNodeScores();
-
-            setCounts({ nodes: snapshot.nodes.length, edges: snapshot.edges.length });
-            fit();
-            publish('idle');
         },
-        [fit, publish, clearMetrics, refreshNodeScores]
+        [fit, readSelected]
     );
 
     /*
-        CYTOSCAPE SETUP
+        RENDER LOOP: draws whatever the simulation last published, every frame
     */
     useEffect(() => {
-        if (!containerRef.current) return;
+        let raf = 0;
+        const frame = (now: number) => {
+            raf = requestAnimationFrame(frame);
+            const client = clientRef.current;
+            const view = viewRef.current;
+            if (!client || !view) return;
+            const start = performance.now();
 
-        const cy = cytoscape({
-            container: containerRef.current,
-            layout: { name: 'preset' },
-            minZoom: 0.02,
-            maxZoom: 6,
-            boxSelectionEnabled: false,
-            selectionType: 'single',
-        });
-        cyRef.current = cy;
-
-        const indexOf = (node: cytoscape.NodeSingular) => indexByIdRef.current.get(node.id());
-
-        // Dragging pins a node: the layout reads its position from the
-        // pointer instead of moving it
-        cy.on('grab', 'node', (e) => {
-            const i = indexOf(e.target);
-            if (i !== undefined) grabbedRef.current.add(i);
-        });
-        cy.on('drag', 'node', (e) => {
-            const i = indexOf(e.target);
-            const node = i !== undefined ? layoutRef.current?.nodeList[i] : undefined;
-            if (node) {
-                const { x, y } = e.target.position();
-                node.r = new Vec2D([x, y]);
-                node.v = new Vec2D();
-                interpRef.current.hold(i!, x, y);
+            const buffer = readBufferRef.current;
+            const read = client.readPositions(buffer);
+            const last = lastReadRef.current;
+            const fresh = read !== null && read.version !== last.version;
+            if (fresh) {
+                interpRef.current.push(buffer, read.snapVersion !== last.snapVersion, now);
+                lastReadRef.current = read;
             }
-        });
-        cy.on('free', 'node', (e) => {
-            const i = indexOf(e.target);
-            if (i !== undefined) grabbedRef.current.delete(i);
-            layoutRef.current?.wake();
-            refreshNodeScores();
-        });
+            if (fresh || interpRef.current.moving(now)) {
+                interpRef.current.sample(now, drawnRef.current);
+                // The renderer leaves a node being dragged where the pointer has it
+                view.setPositions(drawnRef.current);
+                // Hold the camera still while a node is dragged, so it stays under the pointer
+                if (displayRef.current.autoFit && grabbedRef.current.size === 0) fit();
+            }
 
-        cy.on('resize', () => {
-            if (displayRef.current.autoFit) fit();
-        });
-
-        // Selecting a node highlights its neighborhood
-        cy.on('select', 'node', (e) => {
-            selectedIndexRef.current = indexOf(e.target) ?? null;
-            cy.batch(() => {
-                cy.elements().addClass('faded');
-                const hood = e.target.closedNeighborhood();
-                hood.removeClass('faded');
-                hood.edges().addClass('highlight');
-            });
-            setSelected(readSelected());
-        });
-        cy.on('unselect', 'node', () => {
-            selectedIndexRef.current = null;
-            cy.batch(() => cy.elements().removeClass('faded highlight'));
-            setSelected(null);
-        });
-
-        loadGraph('grid', 200);
-        setMode('running');
-
-        if (import.meta.env.DEV) {
-            (window as unknown as { cy?: cytoscape.Core }).cy = cy;
-        }
-
-        return () => {
-            cy.destroy();
-            cyRef.current = null;
+            const perf = perfRef.current;
+            perf.frames++;
+            perf.renderMs += performance.now() - start;
         };
-        // Runs once; graph changes go through loadGraph
+        raf = requestAnimationFrame(frame);
+        return () => cancelAnimationFrame(raf);
+    }, [fit]);
+
+    /*
+        GRAPH LOADING
+    */
+    /** Send a graph (with optional starting positions) to the current client */
+    const sendLoad = useCallback((spec: GraphSpec, positions?: Float64Array) => {
+        send({
+            type: 'load',
+            graph: spec,
+            params: layoutParamsRef.current,
+            metrics: metricSettingsRef.current,
+            scores: scoreRequest(displayRef.current),
+            rate: rateFor(layoutParamsRef.current, speedRef.current),
+            positions,
+        });
+    }, [send]);
+
+    /** Generate a new graph, give it to the simulation and the renderer, and start it */
+    const loadGraph = useCallback(
+        (type: GraphType, n: number) => {
+            const view = viewRef.current;
+            if (!view) return;
+            const spec = graphSpecOf(generateGraph(type, n));
+            const count = spec.ids.length;
+
+            // The simulation starts nodes on this same grid
+            const spacing = layoutParamsRef.current.spacing;
+            const side = Math.ceil(Math.sqrt(count));
+            const positions = new Float64Array(count * 2);
+            for (let i = 0; i < count; i++) {
+                positions[2 * i] = (i % side) * spacing;
+                positions[2 * i + 1] = Math.floor(i / side) * spacing;
+            }
+            const degrees = Array.from({ length: count }, () => 0);
+            for (const e of spec.edges) {
+                degrees[e.source]++;
+                degrees[e.target]++;
+            }
+
+            const viewGraph: ViewGraph = { ids: spec.ids, edges: spec.edges, degrees, positions };
+            specRef.current = spec;
+            viewGraphRef.current = viewGraph;
+            degreesRef.current = degrees;
+            readBufferRef.current = new Float64Array(count * 2);
+            drawnRef.current = Float64Array.from(positions);
+            interpRef.current.push(positions, true, performance.now());
+            lastReadRef.current = { version: -1, snapVersion: -1 };
+            regionKeyRef.current = '';
+            grabbedRef.current.clear();
+            selectedIndexRef.current = null;
+            nodeScoresRef.current = null;
+            historyRef.current = [];
+            view.setGraph(viewGraph);
+            setMetricRecords({});
+            setCounts({ nodes: count, edges: spec.edges.length });
+            fit();
+
+            sendLoad(spec);
+            send({ type: 'run', mode: 'running' });
+        },
+        [fit, send, sendLoad]
+    );
+
+    /*
+        RENDERER
+    */
+    /** Create a renderer of the given kind, and give it the current graph */
+    const mountView = useCallback(
+        (kind: RendererKind) => {
+            const container = containerRef.current;
+            if (!container) return;
+            viewRef.current?.destroy();
+            container.replaceChildren();
+
+            const events: ViewEvents = {
+                // Dragging pins a node: the simulation holds it where the pointer has it
+                onDragStart: (i) => grabbedRef.current.add(i),
+                onDrag: (i, x, y) => send({ type: 'drag', index: i, x, y }),
+                onDragEnd: (i) => {
+                    grabbedRef.current.delete(i);
+                    send({ type: 'release', index: i });
+                },
+                onSelect: (i) => {
+                    selectedIndexRef.current = i;
+                    setSelected(readSelected());
+                },
+                onResize: () => {
+                    if (displayRef.current.autoFit) fit();
+                },
+            };
+            const view = createView(kind, container, events, displayRef.current);
+            viewRef.current = view;
+            grabbedRef.current.clear();
+            selectedIndexRef.current = null;
+            setSelected(null);
+
+            const graph = viewGraphRef.current;
+            if (graph) {
+                view.setGraph({ ...graph, positions: Float64Array.from(drawnRef.current) });
+                view.setRegion(snapshotRef.current?.region ?? []);
+                view.setHeat(nodeScoresRef.current?.heat ?? null);
+                fit();
+            }
+            if (import.meta.env.DEV) {
+                (window as unknown as { view?: GraphView }).view = view;
+            }
+        },
+        [fit, readSelected, send]
+    );
+
+    /*
+        SIMULATION CLIENT
+    */
+    /** Create a client for a transport; carry the current graph and run state over */
+    const connect = useCallback(
+        (kind: Transport) => {
+            clientRef.current?.dispose();
+            const client = createSimulationClient(kind);
+            client.subscribe(handleEvent);
+            clientRef.current = client;
+            lastReadRef.current = { version: -1, snapVersion: -1 };
+            simPerfRef.current = null;
+            if (import.meta.env.DEV) {
+                (window as unknown as { sim?: unknown }).sim = { client, perf: simPerfRef };
+            }
+            const spec = specRef.current;
+            if (spec) {
+                sendLoad(spec, Float64Array.from(drawnRef.current));
+                const running = modeRef.current;
+                if (running !== 'idle') send({ type: 'run', mode: running });
+            }
+            return client;
+        },
+        [handleEvent, send, sendLoad]
+    );
+
+    useEffect(() => {
+        mountView(displayRef.current.renderer);
+        connect(transport);
+        loadGraph('grid', 200);
+        return () => {
+            clientRef.current?.dispose();
+            clientRef.current = null;
+            viewRef.current?.destroy();
+            viewRef.current = null;
+        };
+        // Runs once; graph, renderer and transport changes have their own paths
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    /*
-        PARAMETER SYNC
-    */
-    useEffect(() => {
-        const current = layoutRef.current;
-        if (!current) return;
+    const changeTransport = useCallback(
+        (kind: Transport) => {
+            const client = connect(kind);
+            // Shared memory may have fallen back to messages
+            setTransport(client.transport);
+        },
+        [connect]
+    );
 
-        // Switch algorithm mid-run, carrying positions (and state, where the
-        // algorithms share it) across
-        if (!layoutMatches(current, layoutParams)) {
-            const next = switchLayout(current, current.snapshot(), layoutParams);
-            if (next instanceof MonteCarloLayout) next.objective = qualityFor(metricSettingsRef.current);
-            layoutRef.current = next;
-            syncRegion();
+    /*
+        SETTINGS → SIMULATION
+    */
+    const firstSync = useRef(true);
+    useEffect(() => {
+        if (firstSync.current) {
+            firstSync.current = false;
             return;
         }
-
-        applyLayoutParams(current, layoutParams);
-        // A parameter change can un-converge the layout
-        current.wake();
-    }, [layoutParams, syncRegion]);
-
-    // Monte Carlo optimizes the overall quality as configured in the metrics panel
-    useEffect(() => {
-        const layout = layoutRef.current;
-        if (layout instanceof MonteCarloLayout) layout.objective = qualityFor(metricSettings);
-    }, [metricSettings]);
+        send({ type: 'params', params: layoutParams });
+        send({ type: 'rate', iterationsPerSecond: rateFor(layoutParams, speedRef.current) });
+    }, [layoutParams, send]);
 
     useEffect(() => {
-        cyRef.current?.style(buildStylesheet(display, degreeRangeRef.current));
-        refreshNodeScores();
+        send({ type: 'rate', iterationsPerSecond: rateFor(layoutParamsRef.current, speed) });
+    }, [speed, send]);
+
+    useEffect(() => {
+        send({ type: 'metricSettings', settings: metricSettings });
+    }, [metricSettings, send]);
+
+    const coloringKey = `${display.colorBy}|${display.priorityCost}`;
+    useEffect(() => {
+        send({ type: 'scores', request: scoreRequest(displayRef.current) });
+    }, [coloringKey, send]);
+
+    useEffect(() => {
+        // A different renderer is a new view; anything else restyles the current one
+        if (viewRef.current && viewRef.current.kind !== display.renderer) mountView(display.renderer);
+        viewRef.current?.setDisplay(display);
         if (display.autoFit) fit();
-    }, [display, fit, refreshNodeScores]);
-
-    /*
-        SIMULATION LOOP
-    */
-    useEffect(() => {
-        if (mode === 'idle') return;
-
-        let raf = 0;
-        const clock = clockRef.current;
-        const interp = interpRef.current;
-        const startIteration = layoutRef.current?.iteration ?? 0;
-
-        const stop = (status: SimStatus) => {
-            setMode('idle');
-            // One final measurement of where the layout came to rest
-            if (metricSettingsRef.current.live) computeMetrics(liveMetricIds(metricSettingsRef.current));
-            // Draw where the layout actually stopped, not one iteration behind
-            syncPositions();
-            syncRegion();
-            refreshNodeScores();
-            publish(status);
-            if (status !== 'idle') fit();
-        };
-
-        const frame = () => {
-            raf = requestAnimationFrame(frame);
-            const layout = layoutRef.current;
-            if (!layout) return;
-
-            const p = layoutParamsRef.current;
-
-            // Physics
-            const iterationsBefore = layout.iteration;
-            const start = performance.now();
-            let converged: boolean;
-            if (mode === 'solving') {
-                do {
-                    converged = layout.advanceBy(4);
-                } while (
-                    !converged &&
-                    performance.now() - start < SOLVE_BUDGET_MS &&
-                    layout.iteration - startIteration < layout.iterationBudget
-                );
-            } else {
-                // Iterations due at the playback speed. The positions before
-                // the last one are kept so drawing can glide towards it.
-                const due = clock.tick(p.stepsPerFrame, speedRef.current);
-                converged = due > 1 && layout.advanceBy(due - 1);
-                if (due > 0) {
-                    interp.capture(layout.nodeList);
-                    if (!converged) converged = layout.advanceBy(1);
-                }
-            }
-            const stepped = layout.iteration !== iterationsBefore;
-            const layoutMs = performance.now() - start;
-            const runIterations = layout.iteration - startIteration;
-
-            // Hold dragged nodes where the pointer has them
-            for (const i of grabbedRef.current) {
-                const { x, y } = cyNodesRef.current[i].position();
-                layout.nodeList[i].r = new Vec2D([x, y]);
-                layout.nodeList[i].v = new Vec2D();
-                interp.hold(i, x, y);
-            }
-
-            // Render
-            const renderStart = performance.now();
-            if (mode === 'solving') syncPositions();
-            else syncPositions(clock.fraction);
-            if (displayRef.current.autoFit) fit();
-            const perf = perfRef.current;
-            perf.simFrames++;
-            perf.layoutMs += layoutMs;
-            perf.renderMs += performance.now() - renderStart;
-            perf.iterations += layout.iteration - iterationsBefore;
-            if (stepped) {
-                recordEnergy();
-                maybeRefreshNodeScores();
-            }
-
-            syncRegion();
-
-            // Live metrics, each on its own schedule
-            const metrics = metricSettingsRef.current;
-            if (metrics.live && stepped) {
-                const last: Record<string, number | undefined> = {};
-                for (const metric of layoutMetrics) last[metric.id] = metricRecordsRef.current[metric.id]?.iteration;
-                const due = dueMetricIds(metrics, last, layout.iteration);
-                if (due.length > 0) computeMetrics(due);
-            }
-
-            // Stopping
-            if (mode === 'continuous') {
-                if (converged) layout.wake();
-            } else {
-                if (converged) return stop('converged');
-                if (runIterations >= layout.iterationBudget) return stop('limit');
-            }
-
-            publish(mode);
-        };
-
-        layoutRef.current?.wake();
-        raf = requestAnimationFrame(frame);
-        return () => cancelAnimationFrame(raf);
-    }, [mode, fit, publish, recordEnergy, syncPositions, computeMetrics, refreshNodeScores, maybeRefreshNodeScores, syncRegion]);
+    }, [display, fit, mountView]);
 
     /*
         ACTIONS
     */
-    /** Start a run of the given kind, switch to it, or stop it if it's active */
+    /** Start a run of the given kind, or stop it if it's active */
     const toggleRun = useCallback(
-        (kind: RunMode) => {
-            const next: Mode = mode === kind ? 'idle' : kind;
-            setMode(next);
-            setStats((s) => ({ ...s, status: next }));
+        (kind: 'running' | 'continuous') => {
+            send(modeRef.current === kind ? { type: 'pause' } : { type: 'run', mode: kind });
         },
-        [mode]
+        [send]
     );
     const toggleAutoRun = useCallback(() => toggleRun('running'), [toggleRun]);
     const toggleContinuous = useCallback(() => toggleRun('continuous'), [toggleRun]);
-
-    const stepOnce = useCallback(() => {
-        const layout = layoutRef.current;
-        if (!layout) return;
-        setMode('idle');
-        layout.wake();
-        layout.advanceBy(1);
-        syncPositions();
-        recordEnergy();
-        refreshNodeScores();
-        publish('idle');
-    }, [publish, recordEnergy, syncPositions, refreshNodeScores]);
-
-    const solve = useCallback(() => setMode('solving'), []);
-
-    const kick = useCallback(() => {
-        const layout = layoutRef.current;
-        if (!layout) return;
-        const { kickStrength, restartOnKick } = layoutParamsRef.current;
-        // Also wakes the layout and resets its step size, so a run in
-        // progress carries on from the kicked positions
-        layout.randomKick(kickStrength * layout.spacing);
-        syncPositions();
-        refreshNodeScores();
-        if (displayRef.current.autoFit) fit();
-
-        if (mode === 'idle') {
-            if (restartOnKick) {
-                setMode('running');
-            } else {
-                publish('idle');
-            }
-        }
-    }, [mode, fit, publish, syncPositions, refreshNodeScores]);
-
+    const stepOnce = useCallback(() => send({ type: 'step' }), [send]);
+    const solve = useCallback(() => send({ type: 'run', mode: 'solving' }), [send]);
+    const kick = useCallback(() => send({ type: 'kick' }), [send]);
     const resetToGrid = useCallback(() => {
-        layoutRef.current?.initialize();
         historyRef.current = [];
-        syncPositions();
-        refreshNodeScores();
-        fit();
-        publish('idle');
-        setMode('idle');
-    }, [fit, publish, syncPositions, refreshNodeScores]);
-
+        send({ type: 'reset' });
+    }, [send]);
     const shuffle = useCallback(() => {
-        layoutRef.current?.randomize();
         historyRef.current = [];
-        syncPositions();
-        refreshNodeScores();
-        fit();
-        publish('idle');
-    }, [fit, publish, syncPositions, refreshNodeScores]);
-
-    const reheat = useCallback(() => {
-        const layout = layoutRef.current;
-        if (!layout) return;
-        layout.reheat();
-        publish(mode);
-    }, [mode, publish]);
+        send({ type: 'shuffle' });
+    }, [send]);
+    const reheat = useCallback(() => send({ type: 'reheat' }), [send]);
 
     const updateLayout = useCallback(
         (patch: Partial<LayoutParams>) => setLayoutParams((p) => ({ ...p, ...patch })),
@@ -968,25 +743,13 @@ const GraphVisualizer = () => {
         []
     );
     const updateMetricSettings = useCallback(
-        (patch: Partial<MetricSettings>) => {
-            const next = { ...metricSettingsRef.current, ...patch };
-            metricSettingsRef.current = next;
-            setMetricSettings(next);
-            // Show values straight away when live updates are switched on
-            if (patch.live) {
-                computeMetrics(liveMetricIds(next));
-            } else if (patch.weights || patch.excluded) {
-                // Reweigh the quality from the results already computed
-                metricRecordsRef.current = withQuality({ ...metricRecordsRef.current }, false);
-                setMetricRecords(metricRecordsRef.current);
-            }
-        },
-        [computeMetrics, withQuality]
+        (patch: Partial<MetricSettings>) => setMetricSettings((s) => ({ ...s, ...patch })),
+        []
     );
     /** Manual compute from the panel: one metric, or all of them */
     const computeFromPanel = useCallback(
-        (id?: string) => computeMetrics(id === undefined ? undefined : [id]),
-        [computeMetrics]
+        (id?: string) => send({ type: 'computeMetrics', ids: id === undefined ? undefined : [id] }),
+        [send]
     );
 
     const typeInfo = graphTypes.find((t) => t.value === graphType)!;
@@ -1086,7 +849,7 @@ const GraphVisualizer = () => {
                         Generate graph
                     </Button>
                 </Brand>
-                <PerfMeter counters={perfRef} />
+                <PerfMeter counters={perfRef} simPerf={simPerfRef} />
             </LeftColumn>
 
             <Shortcuts aria-hidden="true">
@@ -1196,6 +959,9 @@ const GraphVisualizer = () => {
                     onMetricSettingsChange={updateMetricSettings}
                     onComputeMetric={computeFromPanel}
                     scoreLegend={scoreLegend}
+                    transport={transport}
+                    sharedAvailable={sharedMemoryAvailable()}
+                    onTransportChange={changeTransport}
                 />
             )}
         </Stage>

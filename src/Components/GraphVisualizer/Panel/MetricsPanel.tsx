@@ -1,5 +1,5 @@
 import styled from '@emotion/styled';
-import { CompoundQualityMetric, layoutMetrics, qualityMetric, type LayoutMetric, type MetricResult } from 'Graph';
+import { CompoundQualityMetric, layoutMetrics, qualityMetric, type LayoutMetric } from 'Graph';
 import { colors, fonts, radius, accentGradient } from '../../UI/theme';
 import { Button, Hint, Section, Segmented, Slider, Toggle, type ParamSpec } from '../../UI/controls';
 import { Sparkline } from '../../UI/Sparkline';
@@ -19,15 +19,9 @@ import {
     type ScheduleMode,
 } from './metricSchedule';
 
-/** The latest result for a metric, plus its recent values */
-export interface MetricRecord {
-    result: MetricResult;
-    /** Layout iteration the result was computed at */
-    iteration: number;
-    history: number[];
-}
+import type { MetricRecord, MetricRecords } from '../Simulation/protocol';
 
-export type MetricRecords = Readonly<Record<string, MetricRecord>>;
+export type { MetricRecord, MetricRecords };
 
 const iterations = (v: number) => `${v.toFixed(0)} it.`;
 

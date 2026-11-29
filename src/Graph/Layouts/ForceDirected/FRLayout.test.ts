@@ -377,4 +377,31 @@ describe('FRLayout', () => {
             expect(Math.max(...source.nodeSignals.traction)).toBe(0);
         });
     });
+
+    describe('time-boxed batches and timing', () => {
+        it('advanceWithin stops at the iteration cap, or at convergence', () => {
+            const layout = new FRLayout(GraphGen.grid(4, 4));
+            expect(layout.advanceWithin(7, Infinity)).toEqual({ iterations: 7, converged: false });
+            const result = layout.advanceWithin(100000, Infinity);
+            expect(result.converged).toBe(true);
+            expect(layout.iteration).toBe(7 + result.iterations);
+        });
+
+        it('advanceWithin stops when the time budget runs out (after at least one iteration)', () => {
+            const layout = new FRLayout(GraphGen.grid(25, 25));
+            const { iterations } = layout.advanceWithin(100000, 0);
+            expect(iterations).toBe(1);
+        });
+
+        it('measures its own iterations', () => {
+            const layout = new FRLayout(GraphGen.grid(10, 10));
+            layout.advanceBy(5);
+            layout.advanceWithin(3, Infinity);
+            expect(layout.timing.iterations).toBe(8);
+            expect(layout.timing.lastBatchIterations).toBe(3);
+            expect(layout.timing.totalMs).toBeGreaterThanOrEqual(layout.timing.lastBatchMs);
+            layout.resetTiming();
+            expect(layout.timing.iterations).toBe(0);
+        });
+    });
 });

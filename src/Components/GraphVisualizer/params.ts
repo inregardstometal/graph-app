@@ -19,6 +19,7 @@ import {
 } from 'Graph';
 import type { ParamSpec } from '../UI/controls';
 import type { NodeColoring, PriorityCost } from './Styling/nodeColoring';
+import type { RendererKind } from './Rendering/GraphView';
 
 export type Algorithm = 'bh' | 'fr' | 'mc' | 'spring' | 'spectral';
 
@@ -69,6 +70,7 @@ export interface LayoutParams {
 }
 
 export interface DisplayParams {
+    renderer: RendererKind;
     nodeSize: number;
     edgeOpacity: number;
     showLabels: boolean;
@@ -325,6 +327,7 @@ export const defaultLayoutParams: LayoutParams = {
 };
 
 export const defaultDisplayParams: DisplayParams = {
+    renderer: 'sigma',
     nodeSize: 14,
     edgeOpacity: 0.45,
     showLabels: false,

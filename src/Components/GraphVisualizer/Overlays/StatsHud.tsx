@@ -5,7 +5,9 @@ import { Sparkline } from '../../UI/Sparkline';
 import { layoutMetrics, qualityMetric } from 'Graph';
 import { formatMetricValue, formatNormalized, formatQuality, type MetricRecords } from '../Panel/MetricsPanel';
 
-export type SimStatus = 'idle' | 'running' | 'continuous' | 'solving' | 'converged' | 'limit';
+import type { SimStatus } from '../Simulation/protocol';
+
+export type { SimStatus };
 
 export interface SimStats {
     status: SimStatus;
@@ -213,6 +215,37 @@ const MetricRows = styled.dl`
     }
 `;
 
+/** Algorithm state in two columns, to keep the HUD short */
+const DetailGrid = styled.dl`
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 3px 14px;
+    margin: 10px 0 12px;
+    padding-top: 10px;
+    border-top: 1px solid ${colors.line};
+    font-size: 11.5px;
+
+    div {
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+        min-width: 0;
+    }
+    dt {
+        color: ${colors.muted};
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    dd {
+        margin: 0;
+        font-family: ${fonts.mono};
+        color: ${colors.text};
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+    }
+`;
+
 const Selected = styled.div`
     margin-top: 12px;
     padding-top: 10px;
@@ -321,14 +354,14 @@ function StatsHudImpl({ stats, history, nodes, edges, selected, metrics, metrics
             </Grid>
 
             {Object.keys(stats.details).length > 0 && (
-                <MetricRows aria-label="Algorithm state" style={{ marginTop: 10 }}>
+                <DetailGrid aria-label="Algorithm state">
                     {Object.entries(stats.details).map(([label, value]) => (
-                        <div key={label}>
+                        <div key={label} title={label}>
                             <dt>{label}</dt>
                             <dd>{typeof value === 'number' ? formatMetricValue(value) : value}</dd>
                         </div>
                     ))}
-                </MetricRows>
+                </DetailGrid>
             )}
 
             <ChartLabel>
