@@ -19,6 +19,7 @@ interface PerfSnapshot {
 
 const Root = styled.section`
     ${glass}
+    flex: none;
     padding: 12px 16px;
 `;
 

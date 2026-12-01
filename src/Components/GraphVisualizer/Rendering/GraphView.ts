@@ -34,6 +34,12 @@ export interface ViewGraph {
     readonly nodes?: readonly ViewNode[];
 }
 
+/** A node or edge to focus: highlighted with its neighbourhood (a node) or its ends (an edge) */
+export interface FocusTarget {
+    kind: 'node' | 'edge';
+    index: number;
+}
+
 /** What a right-click landed on */
 export type ContextTarget = { kind: 'node'; index: number } | { kind: 'edge'; index: number } | { kind: 'stage' };
 
@@ -43,11 +49,15 @@ export interface ViewEvents {
     /** A dragged node moved to (x, y) in graph coordinates */
     onDrag(index: number, x: number, y: number): void;
     onDragEnd(index: number): void;
-    /** A node was selected, or the selection cleared (null) */
+    /**
+     * A node was focused by clicking it, or focus cleared (null): by clicking
+     * the focused node again, or clicking empty stage
+     */
     onSelect(index: number | null): void;
     /**
      * The picked set changed: nodes and edges gathered for grouping, by
-     * shift-click (toggle) or shift-drag (box) on the stage
+     * shift-click (toggle) or shift-drag (box) on the stage, or cleared by
+     * clicking empty stage
      */
     onPickChange(nodes: readonly number[], edges: readonly number[]): void;
     /** A right-click, at (clientX, clientY); the browser's own menu is suppressed */
@@ -67,7 +77,8 @@ export interface ScreenRect {
  * Draws a graph whose positions come from elsewhere (the layout), and
  * handles the interaction that is a renderer's business: pan, zoom, picking,
  * dragging, selection highlighting, and gathering nodes and edges to group
- * (shift-click toggles one, shift-drag on the stage boxes several).
+ * (shift-click toggles one, shift-drag on the stage boxes several). A plain
+ * click on empty stage clears both focus and picks. Double-clicks never zoom.
  *
  * Everything the visualizer needs goes through here, so renderers can be
  * swapped (and compared) without touching the simulation code.
@@ -107,6 +118,8 @@ export interface GraphView {
      * to the graph as it is. `setGraph` clears it.
      */
     setLevelGroups(groupOf: Int32Array | null): void;
+    /** Focus a node or edge from code, or clear focus (null); doesn't report back */
+    setFocus(target: FocusTarget | null): void;
     /** Replace the picked nodes and edges (e.g. clear them after grouping); doesn't report back */
     setPicked(nodes: readonly number[], edges: readonly number[]): void;
 

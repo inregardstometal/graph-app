@@ -1,5 +1,5 @@
 import styled from '@emotion/styled';
-import { memo } from 'react';
+import { memo, type Ref } from 'react';
 import { accentGradient, colors, fonts, glass, radius } from '../../UI/theme';
 import { Sparkline } from '../../UI/Sparkline';
 import { layoutMetrics, qualityMetric, type StabilityLevel, type StabilityReport } from 'Graph';
@@ -376,9 +376,11 @@ interface Props {
     metrics: MetricRecords;
     /** Whether metrics (and so the overall quality) update while running */
     metricsLive: boolean;
+    /** The HUD's element, e.g. to keep other panels clear of it */
+    ref?: Ref<HTMLDivElement>;
 }
 
-function StatsHudImpl({ stats, history, nodes, edges, selected, metrics, metricsLive }: Props) {
+function StatsHudImpl({ stats, history, nodes, edges, selected, metrics, metricsLive, ref }: Props) {
     const computed = layoutMetrics.filter((m) => metrics[m.id]);
     // Results older than the newest one (e.g. left out of live updates) are dimmed
     const newest = Math.max(...computed.map((m) => metrics[m.id].iteration));
@@ -391,7 +393,7 @@ function StatsHudImpl({ stats, history, nodes, edges, selected, metrics, metrics
     const qualityStale = quality !== undefined && quality.iteration < stats.iteration && !metricsLive;
 
     return (
-        <Root aria-live="polite">
+        <Root aria-live="polite" ref={ref}>
             <Top>
                 <Pill tone={meta.color} pulse={active}>{meta.label}</Pill>
                 <Counts>

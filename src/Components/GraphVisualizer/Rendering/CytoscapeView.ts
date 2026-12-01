@@ -1,7 +1,7 @@
 import cytoscape from 'cytoscape';
 import { buildStylesheet } from '../Styling/graphStyle';
 import type { DisplayParams } from '../params';
-import type { GraphView, RendererKind, ScreenRect, ViewEvents, ViewGraph } from './GraphView';
+import type { FocusTarget, GraphView, RendererKind, ScreenRect, ViewEvents, ViewGraph } from './GraphView';
 import { ALWAYS_LABEL_GROUPS } from './picking';
 import { groupScale } from './nodeSizing';
 import { levelOverlay } from './levelOverlay';
@@ -27,7 +27,8 @@ export class CytoscapeView implements GraphView {
     private view: Pick<ViewGraph, 'ids' | 'edges' | 'nodes'> = { ids: [], edges: [] };
     private labelGroups = false;
     private edgeIndexById = new Map<string, number>();
-    private focused: cytoscape.NodeSingular | null = null;
+    /** The focused node or edge */
+    private focused: cytoscape.SingularElementArgument | null = null;
     /** Nodes inside a selection box, reported once the box closes */
     private boxed: number[] = [];
 
@@ -87,13 +88,14 @@ export class CytoscapeView implements GraphView {
         cy.on('tap', 'node', (e) => {
             const shift = (e.originalEvent as MouseEvent | undefined)?.shiftKey;
             if (shift) this.togglePicked(e.target);
-            else this.focus(this.focused === e.target ? null : e.target);
+            else this.select(this.focused === e.target ? null : e.target);
         });
         cy.on('tap', 'edge', (e) => {
             if ((e.originalEvent as MouseEvent | undefined)?.shiftKey) this.togglePicked(e.target);
         });
+        // A plain tap on the background (not the end of a pan) clears focus and picks
         cy.on('tap', (e) => {
-            if (e.target === cy && !(e.originalEvent as MouseEvent | undefined)?.shiftKey) this.focus(null);
+            if (e.target === cy && !(e.originalEvent as MouseEvent | undefined)?.shiftKey) this.clickAway();
         });
         // Right-click menus
         const at = (e: cytoscape.EventObject) => {
@@ -122,20 +124,43 @@ export class CytoscapeView implements GraphView {
         });
     }
 
-    private focus(node: cytoscape.NodeSingular | null) {
+    private clickAway() {
+        if (this.focused) this.select(null);
+        if (this.cy.elements('.picked').nonempty()) {
+            this.setPicked([], []);
+            this.reportPicks();
+        }
+    }
+
+    /** Focus a node (or nothing) by clicking, and report it */
+    private select(node: cytoscape.NodeSingular | null) {
+        this.focus(node);
+        this.events.onSelect(node ? (this.indexOf(node) ?? null) : null);
+    }
+
+    /** Highlight a node's closed neighbourhood, or an edge and its ends; everything else fades */
+    private focus(element: cytoscape.SingularElementArgument | null) {
         const { cy } = this;
         cy.batch(() => {
             cy.elements().removeClass('faded highlight focused');
-            if (node) {
+            if (element?.isNode()) {
                 cy.elements().addClass('faded');
-                const hood = node.closedNeighborhood();
+                const hood = element.closedNeighborhood();
                 hood.removeClass('faded');
                 hood.edges().addClass('highlight');
-                node.addClass('focused');
+                element.addClass('focused');
+            } else if (element?.isEdge()) {
+                cy.elements().addClass('faded');
+                element.union(element.connectedNodes()).removeClass('faded');
+                element.addClass('highlight');
             }
         });
-        this.focused = node;
-        this.events.onSelect(node ? (this.indexOf(node) ?? null) : null);
+        this.focused = element;
+    }
+
+    setFocus(target: FocusTarget | null): void {
+        const element = target ? (target.kind === 'node' ? this.nodes[target.index] : this.edges[target.index]) : undefined;
+        this.focus(element && !element.removed() ? element : null);
     }
 
     private togglePicked(element: cytoscape.SingularElementArgument) {

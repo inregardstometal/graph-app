@@ -13,16 +13,28 @@ import {
 import { colors, fonts, glass, radius, accentGradient } from '../UI/theme';
 import { IconButton } from '../UI/controls';
 import { ControlPanel } from './Panel/ControlPanel';
-import { defaultMetricSettings, type MetricSettings } from './Panel/metricSchedule';
+import type { MetricSettings } from './Panel/metricSchedule';
 import { StatsHud, type SelectedNode, type SimStats } from './Overlays/StatsHud';
 import { coloringOption, type NodeScores } from './Styling/nodeColoring';
 import type { ScoreLegend } from './Panel/NodeColoringSection';
 import { createView } from './Rendering/createView';
 import { autoNodeSize } from './Rendering/nodeSizing';
 import { levelOverlay, visibleLevel, type LevelOverlay } from './Rendering/levelOverlay';
-import type { ContextTarget, GraphView, RendererKind, ViewEvents, ViewGraph } from './Rendering/GraphView';
+import type { ContextTarget, FocusTarget, GraphView, RendererKind, ViewEvents, ViewGraph } from './Rendering/GraphView';
 import { PerfMeter } from './Overlays/PerfMeter';
 import { GroupBar } from './Overlays/GroupBar';
+import { SelectionSummary } from './Overlays/SelectionSummary';
+import { selectionRows, type SelectionRow } from './Overlays/selectionRows';
+import { usePersistentState, useStateStore } from 'Utils/State';
+import {
+    displaySlot,
+    graphSettingsSlot,
+    layoutSlot,
+    metricSettingsSlot,
+    panelOpenSlot,
+    speedSlot,
+    transportSlot,
+} from './persisted';
 import { NodeInspector, type Inspection } from './Overlays/NodeInspector';
 import { labelOf, leavesOf, propertyRows, summarizeAttributes } from './Overlays/inspect';
 import { GraphContextMenu, type GraphMenuActions } from './Overlays/GraphContextMenu';
@@ -40,7 +52,7 @@ import {
 import { rendererOptions } from './Rendering/createView';
 import { createPerfCounters } from './Overlays/perf';
 import { SpeedControl } from './Playback/SpeedControl';
-import { DEFAULT_SPEED, SnapshotInterpolator, playbackRate, stepSpeed } from './Playback/playback';
+import { SnapshotInterpolator, playbackRate, stepSpeed } from './Playback/playback';
 import { createSimulationClient, sharedMemoryAvailable, type SimulationClient } from './Simulation/SimulationClient';
 import type {
     GraphSpec,
@@ -68,8 +80,6 @@ import {
     ZapIcon,
 } from '../UI/icons';
 import {
-    defaultDisplayParams,
-    defaultLayoutParams,
     generateGraph,
     graphTypes,
     type DisplayParams,
@@ -109,6 +119,7 @@ const LeftColumn = styled.div`
     flex-direction: column;
     gap: 12px;
     z-index: 10;
+    /* max-height is set to end above the stats HUD */
 `;
 
 const Title = styled.div`
@@ -343,10 +354,13 @@ interface Picks {
     size: number;
     /** Picked nodes that are groups */
     groups: readonly string[];
+    /** The picked nodes and edges by index in the visible graph */
+    nodeIndices: readonly number[];
+    edgeIndices: readonly number[];
 }
 
 /** Nothing picked for grouping */
-const noPicks: Picks = { nodes: [], edges: [], size: 0, groups: [] };
+const noPicks: Picks = { nodes: [], edges: [], size: 0, groups: [], nodeIndices: [], edgeIndices: [] };
 
 function picksOf(graph: ViewGraph, nodes: readonly number[], edges: readonly number[]): Picks {
     const members = new Set(nodes);
@@ -359,6 +373,8 @@ function picksOf(graph: ViewGraph, nodes: readonly number[], edges: readonly num
         edges: edges.map((i) => graph.edges[i].id),
         size: members.size,
         groups: nodes.filter((i) => graph.nodes?.[i]?.kind === 'group').map((i) => graph.ids[i]),
+        nodeIndices: nodes,
+        edgeIndices: edges,
     };
 }
 
@@ -389,12 +405,12 @@ const GraphVisualizer = () => {
     /*
         STATE
     */
-    const [layoutParams, setLayoutParams] = useState<LayoutParams>(defaultLayoutParams);
-    const [display, setDisplay] = useState<DisplayParams>(defaultDisplayParams);
-    const [graphType, setGraphType] = useState<GraphType>('grid');
-    const [nodeCount, setNodeCount] = useState(200);
-    /** Each graph type's shape parameter, once changed from its default */
-    const [graphParams, setGraphParams] = useState<Partial<Record<GraphType, number>>>({});
+    // Settings are kept between visits (see persisted.ts)
+    const store = useStateStore();
+    const [layoutParams, setLayoutParams] = usePersistentState(layoutSlot);
+    const [display, setDisplay] = usePersistentState(displaySlot);
+    const [graphSettings, setGraphSettings] = usePersistentState(graphSettingsSlot);
+    const { type: graphType, nodeCount, params: graphParams } = graphSettings;
     // Mirrors the simulation's mode, as reported in its frames
     const [mode, setMode] = useState<SimMode>('idle');
     const [stats, setStats] = useState<SimStats>(idleStats);
@@ -406,13 +422,15 @@ const GraphVisualizer = () => {
     const [dragging, setDragging] = useState(false);
     /** The node whose details were closed (they reopen for the next node) */
     const [inspectorClosedFor, setInspectorClosedFor] = useState<string | null>(null);
-    const [panelOpen, setPanelOpen] = useState(true);
-    const [speed, setSpeed] = useState(DEFAULT_SPEED);
-    const [transport, setTransport] = useState<Transport>(sharedMemoryAvailable() ? 'shared' : 'message');
-    const [metricSettings, setMetricSettings] = useState<MetricSettings>(defaultMetricSettings);
+    const [panelOpen, setPanelOpen] = usePersistentState(panelOpenSlot);
+    const [speed, setSpeed] = usePersistentState(speedSlot);
+    const [transport, setTransport] = usePersistentState(transportSlot);
+    const [metricSettings, setMetricSettings] = usePersistentState(metricSettingsSlot);
     const [metricRecords, setMetricRecords] = useState<MetricRecords>({});
     const [scoreLegend, setScoreLegend] = useState<ScoreLegend | null>(null);
     const [picks, setPicks] = useState<Picks>(noPicks);
+    /** The focused node or edge (a focused node is also `selected`) */
+    const [focus, setFocus] = useState<FocusTarget | null>(null);
     const [grouping, setGrouping] = useState<Grouping>({ groups: 0, depth: 0, leaves: 0 });
     const [lastCoarsening, setLastCoarsening] = useState<LastCoarsening | null>(null);
     /** The visible graph, for building menus (the renderer and loop use viewGraphRef) */
@@ -425,6 +443,8 @@ const GraphVisualizer = () => {
         REFS (state the render loop and event handlers read without re-rendering)
     */
     const containerRef = useRef<HTMLDivElement | null>(null);
+    const leftColumnRef = useRef<HTMLDivElement | null>(null);
+    const hudRef = useRef<HTMLDivElement | null>(null);
     const viewRef = useRef<GraphView | null>(null);
     const clientRef = useRef<SimulationClient | null>(null);
     // The ground truth as sent to the simulation, the groups over it, and the
@@ -567,6 +587,26 @@ const GraphVisualizer = () => {
         [fitArea]
     );
 
+    // The left column (selection summary, performance) ends above the stats
+    // HUD, whose height changes with what it shows
+    useEffect(() => {
+        const column = leftColumnRef.current;
+        const hud = hudRef.current;
+        if (!column || !hud) return;
+        const update = () => {
+            const room = hud.getBoundingClientRect().top - column.getBoundingClientRect().top - 12;
+            column.style.maxHeight = `${Math.max(120, room)}px`;
+        };
+        const observer = new ResizeObserver(update);
+        observer.observe(hud);
+        window.addEventListener('resize', update);
+        update();
+        return () => {
+            observer.disconnect();
+            window.removeEventListener('resize', update);
+        };
+    }, []);
+
     // Re-fit into the space the panel frees up or takes away
     useEffect(() => {
         if (displayRef.current.autoFit) fit();
@@ -670,6 +710,7 @@ const GraphVisualizer = () => {
             setContextMenu(null);
             setPicks(noPicks);
             setSelected(null);
+            setFocus(null);
             setCounts({ nodes: count, edges: graph.edges.length });
             setGrouping({
                 groups: hierarchy.groups.length,
@@ -891,7 +932,7 @@ const GraphVisualizer = () => {
             sendLoad(spec, positions);
             if (!positions) send({ type: 'run', mode: 'running' });
         },
-        [send, sendLoad]
+        [send, sendLoad, setLayoutParams, setMetricSettings]
     );
 
     /*
@@ -915,6 +956,7 @@ const GraphVisualizer = () => {
                 },
                 onSelect: (i) => {
                     selectedIndexRef.current = i;
+                    setFocus(i === null ? null : { kind: 'node', index: i });
                     setSelected(readSelected());
                 },
                 onContextMenu: (target, x, y) => setContextMenu({ x, y, target }),
@@ -933,6 +975,7 @@ const GraphVisualizer = () => {
             grabbedRef.current.clear();
             selectedIndexRef.current = null;
             setSelected(null);
+            setFocus(null);
             setPicks(noPicks);
 
             const graph = viewGraphRef.current;
@@ -980,7 +1023,8 @@ const GraphVisualizer = () => {
     useEffect(() => {
         mountView(displayRef.current.renderer);
         connect(transport);
-        loadGraph('grid', 200);
+        // The kind of graph generated last visit
+        loadGraph(graphType, nodeCount, graphParams[graphType]);
         return () => {
             clientRef.current?.dispose();
             clientRef.current = null;
@@ -997,7 +1041,7 @@ const GraphVisualizer = () => {
             // Shared memory may have fallen back to messages
             setTransport(client.transport);
         },
-        [connect]
+        [connect, setTransport]
     );
 
     /*
@@ -1114,6 +1158,52 @@ const GraphVisualizer = () => {
 
     const closeContextMenu = useCallback(() => setContextMenu(null), []);
 
+    /*
+        SELECTION SUMMARY
+    */
+    const summaryRows = useMemo(
+        () =>
+            viewGraph && picks.nodeIndices.length + picks.edgeIndices.length > 1
+                ? selectionRows(viewGraph, picks.nodeIndices, picks.edgeIndices)
+                : null,
+        [viewGraph, picks]
+    );
+
+    /** Focus a listed node or edge on the graph; a node also opens its details */
+    const focusRow = useCallback(
+        (row: SelectionRow | null) => {
+            const target: FocusTarget | null = row ? { kind: row.kind === 'edge' ? 'edge' : 'node', index: row.index } : null;
+            viewRef.current?.setFocus(target);
+            setFocus(target);
+            selectedIndexRef.current = target?.kind === 'node' ? target.index : null;
+            setSelected(readSelected());
+            if (target?.kind === 'node') setInspectorClosedFor(null);
+        },
+        [readSelected]
+    );
+
+    const removeFromPicks = useCallback(
+        (rows: readonly SelectionRow[]) => {
+            const { nodeIndices, edgeIndices } = picksRef.current;
+            const nodes = new Set(rows.filter((r) => r.kind !== 'edge').map((r) => r.index));
+            const edges = new Set(rows.filter((r) => r.kind === 'edge').map((r) => r.index));
+            applyPicks(
+                nodeIndices.filter((i) => !nodes.has(i)),
+                edgeIndices.filter((i) => !edges.has(i))
+            );
+        },
+        [applyPicks]
+    );
+
+    const keepInPicks = useCallback(
+        (rows: readonly SelectionRow[]) =>
+            applyPicks(
+                rows.filter((r) => r.kind !== 'edge').map((r) => r.index),
+                rows.filter((r) => r.kind === 'edge').map((r) => r.index)
+            ),
+        [applyPicks]
+    );
+
     /** Lay the graph out afresh with Yifan Hu's multilevel algorithm */
     const runMultilevel = useCallback(() => {
         if (layoutParamsRef.current.algorithm !== 'multilevel') {
@@ -1123,7 +1213,7 @@ const GraphVisualizer = () => {
             send({ type: 'reset' });
         }
         send({ type: 'run', mode: 'running' });
-    }, [send]);
+    }, [send, setLayoutParams]);
 
     const restoreGroundTruth = useCallback(() => {
         send({ type: 'flatten' });
@@ -1132,15 +1222,15 @@ const GraphVisualizer = () => {
 
     const updateLayout = useCallback(
         (patch: Partial<LayoutParams>) => setLayoutParams((p) => ({ ...p, ...patch })),
-        []
+        [setLayoutParams]
     );
     const updateDisplay = useCallback(
         (patch: Partial<DisplayParams>) => setDisplay((d) => ({ ...d, ...patch })),
-        []
+        [setDisplay]
     );
     const updateMetricSettings = useCallback(
         (patch: Partial<MetricSettings>) => setMetricSettings((s) => ({ ...s, ...patch })),
-        []
+        [setMetricSettings]
     );
     /** Manual compute from the panel: one metric, or all of them */
     const computeFromPanel = useCallback(
@@ -1148,20 +1238,38 @@ const GraphVisualizer = () => {
         [send]
     );
 
-    const changeGraphType = useCallback((type: GraphType) => {
-        const max = graphTypes.find((t) => t.value === type)!.maxNodes;
-        setGraphType(type);
-        setNodeCount((n) => Math.min(n, max));
-    }, []);
+    const changeGraphType = useCallback(
+        (type: GraphType) => {
+            const max = graphTypes.find((t) => t.value === type)!.maxNodes;
+            setGraphSettings((s) => ({ ...s, type, nodeCount: Math.min(s.nodeCount, max) }));
+        },
+        [setGraphSettings]
+    );
+    const setNodeCount = useCallback(
+        (nodeCount: number) => setGraphSettings((s) => ({ ...s, nodeCount })),
+        [setGraphSettings]
+    );
     const generate = useCallback(() => {
         setDataset(null);
         setImportError(null);
         loadGraph(graphType, nodeCount, graphParams[graphType]);
     }, [loadGraph, graphType, nodeCount, graphParams]);
     const changeGraphParam = useCallback(
-        (value: number) => setGraphParams((params) => ({ ...params, [graphType]: value })),
-        [graphType]
+        (value: number) => setGraphSettings((s) => ({ ...s, params: { ...s.params, [s.type]: value } })),
+        [setGraphSettings]
     );
+
+    /** Forget saved settings and go back to the defaults (the graph on screen stays) */
+    const resetSettings = useCallback(() => {
+        store.clear();
+        setLayoutParams(layoutSlot.defaultValue);
+        setDisplay(displaySlot.defaultValue);
+        setGraphSettings(graphSettingsSlot.defaultValue);
+        setPanelOpen(panelOpenSlot.defaultValue);
+        setSpeed(speedSlot.defaultValue);
+        setMetricSettings(metricSettingsSlot.defaultValue);
+        changeTransport(transportSlot.defaultValue);
+    }, [store, setLayoutParams, setDisplay, setGraphSettings, setPanelOpen, setSpeed, setMetricSettings, changeTransport]);
 
     /** Run a coarsening algorithm from the menu */
     const coarsen = useCallback(
@@ -1224,7 +1332,7 @@ const GraphVisualizer = () => {
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    }, [toggleAutoRun, toggleContinuous, stepOnce, solve, kick, fit, resetToGrid, shuffle, reheat, groupPicked, ungroupPicked, clearPicks, runMultilevel]);
+    }, [toggleAutoRun, toggleContinuous, stepOnce, solve, kick, fit, resetToGrid, shuffle, reheat, groupPicked, ungroupPicked, clearPicks, runMultilevel, setSpeed, setPanelOpen]);
 
     const menuActions = useMemo<GraphMenuActions>(
         () => ({
@@ -1308,7 +1416,7 @@ const GraphVisualizer = () => {
             id: 'view',
             label: 'View',
             badge: rendererOptions.find((o) => o.value === display.renderer)?.label.split(' (')[0],
-            content: <ViewMenu display={display} onDisplayChange={updateDisplay} />,
+            content: <ViewMenu display={display} onDisplayChange={updateDisplay} onResetSettings={resetSettings} />,
         },
         { id: 'shortcuts', label: 'Shortcuts', width: 300, content: <ShortcutsMenu /> },
     ];
@@ -1357,8 +1465,17 @@ const GraphVisualizer = () => {
                 menus={menus}
             />
 
-            <LeftColumn>
-
+            <LeftColumn ref={leftColumnRef}>
+                {summaryRows && (
+                    <SelectionSummary
+                        rows={summaryRows}
+                        focused={focus}
+                        onFocus={focusRow}
+                        onRemove={removeFromPicks}
+                        onKeep={keepInPicks}
+                        onClear={clearPicks}
+                    />
+                )}
                 <PerfMeter counters={perfRef} simPerf={simPerfRef} />
             </LeftColumn>
 
@@ -1370,6 +1487,7 @@ const GraphVisualizer = () => {
                 selected={selected}
                 metrics={metricRecords}
                 metricsLive={metricSettings.live}
+                ref={hudRef}
             />
 
             <GroupBar

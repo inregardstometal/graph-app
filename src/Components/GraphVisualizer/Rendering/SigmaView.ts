@@ -3,7 +3,7 @@ import Sigma from 'sigma';
 import { sdfCircle, type FragmentLayer } from 'sigma/rendering';
 import { colors } from '../../UI/theme';
 import type { DisplayParams } from '../params';
-import type { GraphView, RendererKind, ScreenRect, ViewEvents, ViewGraph } from './GraphView';
+import type { FocusTarget, GraphView, RendererKind, ScreenRect, ViewEvents, ViewGraph } from './GraphView';
 import { ALWAYS_LABEL_GROUPS, pickColors } from './picking';
 import { groupScale } from './nodeSizing';
 import { levelOverlay } from './levelOverlay';
@@ -114,7 +114,8 @@ export class SigmaView implements GraphView {
     private degreeRange: [number, number] = [0, 0];
     private display: DisplayParams;
     private dragged: number | null = null;
-    private selected: string | null = null;
+    /** The focused node or edge, by key */
+    private focused: { kind: 'node' | 'edge'; key: string } | null = null;
     private heatOn = false;
     /** Diameter of a plain node, in graph units */
     private nodeDiameter: number;
@@ -264,31 +265,35 @@ export class SigmaView implements GraphView {
             this.dragged = null;
             if (i !== undefined) events.onDragEnd(i);
         });
+        // Sigma doesn't report clicks that end a drag (pan), so a click on
+        // the stage is a deliberate click away
         sigma.on('clickNode', ({ node, event }) => {
             if (event.original.shiftKey) this.togglePicked('node', node);
-            else this.select(node === this.selected ? null : node);
+            else this.select(node === this.focusedNode() ? null : node);
         });
         sigma.on('clickEdge', ({ edge, event }) => {
             if (event.original.shiftKey) this.togglePicked('edge', edge);
         });
         sigma.on('clickStage', ({ event }) => {
-            if (!event.original.shiftKey) this.select(null);
+            if (!event.original.shiftKey) this.clickAway();
         });
         // Sigma reports a second click in quick succession as a double click
-        // (and zooms). With shift held, it's one more pick: shift-clicking
-        // several items quickly, or right after a box, must not be lost.
+        // instead of a click (and zooms, which is turned off here). Treat it
+        // as the click it replaces: shift-clicking several items quickly, or
+        // clicking one node and then another, must not be lost. A second
+        // plain click on the same node keeps it focused.
         sigma.on('doubleClickNode', ({ node, event, preventSigmaDefault }) => {
-            if (!event.original.shiftKey) return;
             preventSigmaDefault();
-            this.togglePicked('node', node);
+            if (event.original.shiftKey) this.togglePicked('node', node);
+            else if (node !== this.focusedNode()) this.select(node);
         });
         sigma.on('doubleClickEdge', ({ edge, event, preventSigmaDefault }) => {
-            if (!event.original.shiftKey) return;
             preventSigmaDefault();
-            this.togglePicked('edge', edge);
+            if (event.original.shiftKey) this.togglePicked('edge', edge);
         });
         sigma.on('doubleClickStage', ({ event, preventSigmaDefault }) => {
-            if (event.original.shiftKey) preventSigmaDefault();
+            preventSigmaDefault();
+            if (!event.original.shiftKey) this.clickAway();
         });
         sigma.on('resize', () => events.onResize());
 
@@ -392,20 +397,51 @@ export class SigmaView implements GraphView {
         if (this.pickedEdges.size) sigma.setEdgesState([...this.pickedEdges], { isPicked: true } as never);
     }
 
-    /** Highlight a node's closed neighbourhood; everything else fades */
+    private focusedNode() {
+        return this.focused?.kind === 'node' ? this.focused.key : null;
+    }
+
+    /** A plain click on empty stage: clear focus and picks */
+    private clickAway() {
+        if (this.focused) this.select(null);
+        if (this.pickedNodes.size + this.pickedEdges.size > 0) {
+            this.setPicked([], []);
+            this.reportPicks();
+        }
+    }
+
+    /** Focus a node (or nothing) by clicking, and report it */
     private select(node: string | null) {
+        this.focus(node === null ? null : { kind: 'node', key: node });
+        this.events.onSelect(node === null ? null : (this.indexById.get(node) ?? null));
+    }
+
+    /**
+     * Highlight a node's closed neighbourhood, or an edge and its ends;
+     * everything else fades
+     */
+    private focus(target: { kind: 'node' | 'edge'; key: string } | null) {
         const { sigma, graph } = this;
-        if (this.selected) {
+        if (this.focused) {
             sigma.setNodesState(graph.nodes(), { isHighlighted: false, isSelected: false } as never);
             sigma.setEdgesState(graph.edges(), { isHighlighted: false } as never);
         }
-        this.selected = node;
-        if (node) {
+        this.focused = target;
+        if (target?.kind === 'node') {
+            const node = target.key;
             sigma.setNodesState([node, ...graph.neighbors(node)], { isHighlighted: true } as never);
             sigma.setNodeState(node, { isSelected: true } as never);
             sigma.setEdgesState(graph.edges(node), { isHighlighted: true } as never);
+        } else if (target?.kind === 'edge') {
+            sigma.setNodesState(graph.extremities(target.key), { isHighlighted: true } as never);
+            sigma.setEdgeState(target.key, { isHighlighted: true } as never);
         }
-        this.events.onSelect(node === null ? null : (this.indexById.get(node) ?? null));
+    }
+
+    setFocus(target: FocusTarget | null): void {
+        const key = target ? (target.kind === 'node' ? this.ids[target.index] : this.edgeIds[target.index]) : undefined;
+        const exists = key !== undefined && (target!.kind === 'node' ? this.graph.hasNode(key) : this.graph.hasEdge(key));
+        this.focus(exists ? { kind: target!.kind, key } : null);
     }
 
     setGraph(view: ViewGraph): void {
@@ -447,7 +483,7 @@ export class SigmaView implements GraphView {
         this.edgeIds = view.edges.map((e) => e.id);
         this.edgeIndexById = new Map(view.edges.map((e, i) => [e.id, i]));
         this.dragged = null;
-        this.selected = null;
+        this.focused = null;
         this.heatOn = false;
         this.pickedNodes.clear();
         this.pickedEdges.clear();

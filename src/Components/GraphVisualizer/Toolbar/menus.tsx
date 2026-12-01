@@ -424,9 +424,11 @@ export const SimulationMenu = memo(function SimulationMenu({
 interface ViewMenuProps {
     display: DisplayParams;
     onDisplayChange: (patch: Partial<DisplayParams>) => void;
+    /** Forget saved settings and go back to the defaults */
+    onResetSettings: () => void;
 }
 
-export const ViewMenu = memo(function ViewMenu({ display, onDisplayChange }: ViewMenuProps) {
+export const ViewMenu = memo(function ViewMenu({ display, onDisplayChange, onResetSettings }: ViewMenuProps) {
     const renderer = rendererOptions.find((o) => o.value === display.renderer)!;
     const slider = (key: keyof typeof displaySpecs) => (
         <Slider
@@ -467,6 +469,14 @@ export const ViewMenu = memo(function ViewMenu({ display, onDisplayChange }: Vie
                 checked={display.autoFit}
                 onChange={(autoFit) => onDisplayChange({ autoFit })}
             />
+            <Spacer />
+            <Button type="button" onClick={onResetSettings} style={{ width: '100%' }}>
+                Reset all settings
+            </Button>
+            <Hint style={{ marginTop: 8 }}>
+                Settings (here, in the panel, and the graph type) are saved in this browser and restored on your next visit.
+                Resetting goes back to the defaults; the graph on screen stays.
+            </Hint>
         </>
     );
 });
@@ -509,6 +519,8 @@ const shortcuts: [keys: string[], action: string][] = [
     [['⇧G'], 'Group the selection'],
     [['U'], 'Ungroup'],
     [['Esc'], 'Clear the selection'],
+    [['Click empty space'], 'Clear focus and the selection'],
+    [['↑', '↓'], 'Step through the selection list'],
     [['Right-click'], 'Menu for a node, edge, or the graph'],
 ];
 

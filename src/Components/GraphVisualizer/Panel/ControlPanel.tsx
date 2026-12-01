@@ -89,7 +89,7 @@ const FieldLabel = styled.label`
     margin-bottom: 6px;
 `;
 
-const algorithmOptions: { value: Algorithm; label: string; cost: string; hint: string }[] = [
+export const algorithmOptions: { value: Algorithm; label: string; cost: string; hint: string }[] = [
     {
         value: 'bh',
         label: 'Barnes–Hut',
@@ -128,32 +128,32 @@ const algorithmOptions: { value: Algorithm; label: string; cost: string; hint: s
     },
 ];
 
-const levelLayoutOptions: { value: LevelLayoutChoice; label: string }[] = [
+export const levelLayoutOptions: { value: LevelLayoutChoice; label: string }[] = [
     { value: 'auto', label: 'Auto (exact FR when small, Barnes–Hut when large)' },
     { value: 'fr', label: 'Fruchterman–Reingold (exact)' },
     { value: 'bh', label: 'Barnes–Hut' },
     { value: 'spring', label: 'Spring embedder' },
 ];
 
-const levelCoarseningOptions: { value: LevelCoarseningChoice; label: string }[] = [
+export const levelCoarseningOptions: { value: LevelCoarseningChoice; label: string }[] = [
     { value: 'auto', label: 'Auto (by degree profile, per level)' },
     { value: 'matching', label: 'Heavy-edge matching' },
     { value: 'fold', label: 'Leaf & chain folding' },
     { value: 'louvain', label: 'Louvain communities' },
 ];
 
-const spectralOptions: { value: SpectralKind; label: string; hint: string }[] = [
+export const spectralOptions: { value: SpectralKind; label: string; hint: string }[] = [
     { value: 'koren', label: 'Degree-normalized', hint: 'Koren (2005): L x = λ D x' },
     { value: 'hall', label: 'Laplacian', hint: 'Hall (1970): L x = λ x' },
 ];
 
-const targetingOptions: { value: TargetingKind; label: string; hint: string }[] = [
+export const targetingOptions: { value: TargetingKind; label: string; hint: string }[] = [
     { value: 'squeeze', label: 'Squeeze (free)', hint: 'Nodes whose forces cancel out. Costs nothing extra.' },
     { value: 'crossings', label: 'Edge crossings', hint: 'Settled nodes with many crossings. O(E²) per trial.' },
     { value: 'random', label: 'Random (baseline)', hint: 'Any node, uniformly. For comparison.' },
 ];
 
-const moveOptions: { value: MonteCarloMove; label: string }[] = [
+export const moveOptions: { value: MonteCarloMove; label: string }[] = [
     { value: 'mixed', label: 'Jitter or mirror' },
     { value: 'jitter', label: 'Jitter' },
     { value: 'flip', label: 'Mirror' },
