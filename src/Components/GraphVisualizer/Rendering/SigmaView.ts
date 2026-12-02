@@ -131,6 +131,8 @@ export class SigmaView implements GraphView {
     /** Shift-drag selection box, in viewport pixels */
     private box: { x0: number; y0: number; x1: number; y1: number } | null = null;
     private readonly boxElement: HTMLDivElement;
+    /** Set while `fit` moves the camera, so its moves aren't taken for the user's */
+    private fitting = false;
 
     constructor(
         container: HTMLElement,
@@ -296,6 +298,11 @@ export class SigmaView implements GraphView {
             if (!event.original.shiftKey) this.clickAway();
         });
         sigma.on('resize', () => events.onResize());
+        // Any camera move not made by fit is the user's: a pan, a wheel or
+        // pinch zoom, or the inertia that carries on after a pan
+        sigma.getCamera().on('updated', () => {
+            if (!this.fitting) events.onUserViewportChange();
+        });
 
         // Right-click menus
         const at = (event: { original: MouseEvent | TouchEvent }) => {
@@ -641,7 +648,12 @@ export class SigmaView implements GraphView {
         const target = { x: (area.x1 + area.x2) / 2, y: (area.y1 + area.y2) / 2 };
         const a = sigma.viewportToFramedGraph(centre, { cameraState: zoomed });
         const b = sigma.viewportToFramedGraph(target, { cameraState: zoomed });
-        camera.setState({ ...zoomed, x: zoomed.x + a.x - b.x, y: zoomed.y + a.y - b.y });
+        this.fitting = true;
+        try {
+            camera.setState({ ...zoomed, x: zoomed.x + a.x - b.x, y: zoomed.y + a.y - b.y });
+        } finally {
+            this.fitting = false;
+        }
     }
 
     size() {

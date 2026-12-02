@@ -32,6 +32,14 @@ export interface MultilevelConfig {
      * starts cooler than a layout from scratch
      */
     refineStep: number;
+    /**
+     * Furthest a node of any level moves per iteration, in spacings times
+     * ∛mass (FR family; see FRLayout.maxDisplacement). Coarse nodes stand
+     * for many and feel forces thousands of times stronger than plain ones;
+     * uncapped, they thrash for hundreds of iterations before settling. 1
+     * was too tight in tests (coarse levels crawled to their limit).
+     */
+    maxDisplacement: number;
     /** Applies settings to each level's layout when it's created, and when settings change */
     configure?: (layout: IterativeLayout, role: LevelRole) => void;
     /** Identifies the configuration, to tell whether new settings need a new layout */
@@ -46,6 +54,7 @@ export const defaultMultilevelConfig: MultilevelConfig = {
     minReduction: 0.05,
     goodReduction: 0.25,
     refineStep: 0.5,
+    maxDisplacement: 3,
 };
 
 /** One level of the hierarchy */
@@ -217,6 +226,7 @@ export class MultilevelLayout extends BaseIterativeLayout {
         this.config.configure?.(layout, role);
         // Coarse levels only make sense at the right scale
         if (role !== 'finest') layout.compoundAware = true;
+        if (layout instanceof FRLayout) layout.maxDisplacement = this.config.maxDisplacement;
     }
 
     /**

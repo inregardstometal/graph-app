@@ -275,6 +275,18 @@ const LoopButton = styled.button<{ playing: boolean }>`
     }
 `;
 
+/** Marks the Fit button while following is paused */
+const PausedDot = styled.span`
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: ${colors.warning};
+    box-shadow: 0 0 0 2px ${colors.bg};
+`;
+
 /** Space the floating panels take up at each edge of the viewport */
 const PANEL_INSET = 16 + 300 + 16;
 const DOCK_INSET = 92;
@@ -540,6 +552,33 @@ const GraphVisualizer = () => {
         if (area) viewRef.current?.fit(area, MAX_FIT_ZOOM);
     }, [fitArea]);
 
+    /*
+        FOLLOWING THE LAYOUT
+    */
+    /** You've panned or zoomed since following last started (see FollowMode) */
+    const viewMovedRef = useRef(false);
+    const [viewMoved, setViewMoved] = useState(false);
+    /** Whether the camera should follow the layout now */
+    const following = useCallback(() => {
+        const mode = displayRef.current.follow;
+        return mode === 'always' || (mode === 'untilMoved' && !viewMovedRef.current);
+    }, []);
+    /** A fresh start (new graph, new layout, Fit): follow again */
+    const resumeFollowing = useCallback(() => {
+        viewMovedRef.current = false;
+        setViewMoved(false);
+    }, []);
+    const onUserViewportChange = useCallback(() => {
+        if (viewMovedRef.current) return;
+        viewMovedRef.current = true;
+        setViewMoved(true);
+    }, []);
+    /** Fit on request (the Fit button, F, the menu): also resumes following */
+    const fitAndFollow = useCallback(() => {
+        resumeFollowing();
+        fit();
+    }, [fit, resumeFollowing]);
+
     /**
      * Size nodes: as set, or from the drawn layout (see nodeSizing). Small
      * changes are ignored and moderate ones eased in, so sizes don't flicker
@@ -609,8 +648,8 @@ const GraphVisualizer = () => {
 
     // Re-fit into the space the panel frees up or takes away
     useEffect(() => {
-        if (displayRef.current.autoFit) fit();
-    }, [panelOpen, fit]);
+        if (following()) fit();
+    }, [panelOpen, fit, following]);
 
     const readSelected = useCallback((): Selection | null => {
         const index = selectedIndexRef.current;
@@ -725,9 +764,11 @@ const GraphVisualizer = () => {
                 setLastCoarsening({ algorithm: pendingCoarsenRef.current, levels: event.levels ?? [] });
                 pendingCoarsenRef.current = null;
             }
-            if (event.reason === 'load' || displayRef.current.autoFit) fit();
+            // A new graph is a fresh start; regrouping keeps a view you chose
+            if (event.reason === 'load') resumeFollowing();
+            if (event.reason === 'load' || following()) fit();
         },
-        [fit, applyNodeSize]
+        [fit, applyNodeSize, following, resumeFollowing]
     );
 
     const handleEvent = useCallback(
@@ -745,7 +786,7 @@ const GraphVisualizer = () => {
                         setMode(snapshot.mode);
                         // Frame the layout where a run came to rest
                         const stopped = snapshot.status === 'converged' || snapshot.status === 'limit';
-                        if (stopped && displayRef.current.autoFit) fit();
+                        if (stopped && following()) fit();
                     }
                     if (snapshot.energy > 0 && snapshot.iteration !== previous?.iteration) {
                         const h = historyRef.current;
@@ -798,7 +839,7 @@ const GraphVisualizer = () => {
                     break;
             }
         },
-        [applyStructure, applyNodeSize, fit, readSelected]
+        [applyStructure, applyNodeSize, fit, readSelected, following]
     );
 
     /*
@@ -828,7 +869,7 @@ const GraphVisualizer = () => {
                 // The renderer leaves a node being dragged where the pointer has it
                 view.setPositions(drawnRef.current);
                 // Hold the camera still while a node is dragged, so it stays under the pointer
-                if (displayRef.current.autoFit && grabbedRef.current.size === 0) fit();
+                if (following() && grabbedRef.current.size === 0) fit();
             }
             // Follow the layout while it moves, finish easing, and size once more
             // when it comes to rest (a quick solve can finish between updates)
@@ -844,7 +885,7 @@ const GraphVisualizer = () => {
         };
         raf = requestAnimationFrame(frame);
         return () => cancelAnimationFrame(raf);
-    }, [fit, applyNodeSize]);
+    }, [fit, applyNodeSize, following]);
 
     /*
         GRAPH LOADING
@@ -960,13 +1001,14 @@ const GraphVisualizer = () => {
                     setSelected(readSelected());
                 },
                 onContextMenu: (target, x, y) => setContextMenu({ x, y, target }),
+                onUserViewportChange,
                 onPickChange: (nodes, edges) => {
                     const graph = viewGraphRef.current;
                     if (!graph) return;
                     setPicks(picksOf(graph, nodes, edges));
                 },
                 onResize: () => {
-                    if (displayRef.current.autoFit) fit();
+                    if (following()) fit();
                     applyNodeSize(true);
                 },
             };
@@ -991,7 +1033,7 @@ const GraphVisualizer = () => {
                 (window as unknown as { view?: GraphView }).view = view;
             }
         },
-        [fit, readSelected, send, applyNodeSize]
+        [fit, readSelected, send, applyNodeSize, following, onUserViewportChange]
     );
 
     /*
@@ -1075,8 +1117,9 @@ const GraphVisualizer = () => {
         if (viewRef.current && viewRef.current.kind !== display.renderer) mountView(display.renderer);
         viewRef.current?.setDisplay(display);
         applyNodeSize(true);
-        if (display.autoFit) fit();
-    }, [display, fit, mountView, applyNodeSize]);
+        if (following()) fit();
+    }, [display, fit, mountView, applyNodeSize, following]);
+
 
     // Group sizes depend on whether forces are compound-aware
     useEffect(() => {
@@ -1098,14 +1141,17 @@ const GraphVisualizer = () => {
     const stepOnce = useCallback(() => send({ type: 'step' }), [send]);
     const solve = useCallback(() => send({ type: 'run', mode: 'solving' }), [send]);
     const kick = useCallback(() => send({ type: 'kick' }), [send]);
+    // Starting the layout over is a fresh start for following it too
     const resetToGrid = useCallback(() => {
         historyRef.current = [];
+        resumeFollowing();
         send({ type: 'reset' });
-    }, [send]);
+    }, [send, resumeFollowing]);
     const shuffle = useCallback(() => {
         historyRef.current = [];
+        resumeFollowing();
         send({ type: 'shuffle' });
-    }, [send]);
+    }, [send, resumeFollowing]);
     const reheat = useCallback(() => send({ type: 'reheat' }), [send]);
 
     /*
@@ -1206,6 +1252,7 @@ const GraphVisualizer = () => {
 
     /** Lay the graph out afresh with Yifan Hu's multilevel algorithm */
     const runMultilevel = useCallback(() => {
+        resumeFollowing();
         if (layoutParamsRef.current.algorithm !== 'multilevel') {
             // Switching algorithm starts a multilevel run from scratch
             setLayoutParams((p) => ({ ...p, algorithm: 'multilevel' }));
@@ -1213,7 +1260,7 @@ const GraphVisualizer = () => {
             send({ type: 'reset' });
         }
         send({ type: 'run', mode: 'running' });
-    }, [send, setLayoutParams]);
+    }, [send, setLayoutParams, resumeFollowing]);
 
     const restoreGroundTruth = useCallback(() => {
         send({ type: 'flatten' });
@@ -1225,8 +1272,12 @@ const GraphVisualizer = () => {
         [setLayoutParams]
     );
     const updateDisplay = useCallback(
-        (patch: Partial<DisplayParams>) => setDisplay((d) => ({ ...d, ...patch })),
-        [setDisplay]
+        (patch: Partial<DisplayParams>) => {
+            // Choosing a follow mode starts following afresh
+            if (patch.follow) resumeFollowing();
+            setDisplay((d) => ({ ...d, ...patch }));
+        },
+        [setDisplay, resumeFollowing]
     );
     const updateMetricSettings = useCallback(
         (patch: Partial<MetricSettings>) => setMetricSettings((s) => ({ ...s, ...patch })),
@@ -1312,7 +1363,7 @@ const GraphVisualizer = () => {
                 s: stepOnce,
                 Enter: solve,
                 k: kick,
-                f: fit,
+                f: fitAndFollow,
                 g: resetToGrid,
                 r: shuffle,
                 h: reheat,
@@ -1332,7 +1383,7 @@ const GraphVisualizer = () => {
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-    }, [toggleAutoRun, toggleContinuous, stepOnce, solve, kick, fit, resetToGrid, shuffle, reheat, groupPicked, ungroupPicked, clearPicks, runMultilevel, setSpeed, setPanelOpen]);
+    }, [toggleAutoRun, toggleContinuous, stepOnce, solve, kick, fitAndFollow, resetToGrid, shuffle, reheat, groupPicked, ungroupPicked, clearPicks, runMultilevel, setSpeed, setPanelOpen]);
 
     const menuActions = useMemo<GraphMenuActions>(
         () => ({
@@ -1357,9 +1408,9 @@ const GraphVisualizer = () => {
             restoreGroundTruth,
             multilevel: runMultilevel,
             resetToGrid,
-            fit,
+            fit: fitAndFollow,
         }),
-        [applyPicks, send, settle, groupPicked, clearPicks, coarsen, restoreGroundTruth, runMultilevel, resetToGrid, fit]
+        [applyPicks, send, settle, groupPicked, clearPicks, coarsen, restoreGroundTruth, runMultilevel, resetToGrid, fitAndFollow]
     );
 
     const menus: MenuDef[] = [
@@ -1420,6 +1471,9 @@ const GraphVisualizer = () => {
         },
         { id: 'shortcuts', label: 'Shortcuts', width: 300, content: <ShortcutsMenu /> },
     ];
+
+    /** Following is waiting for a Fit (or a fresh layout) since you moved the view */
+    const followPaused = display.follow === 'untilMoved' && viewMoved;
 
     // What the grouping bar offers
     const focusedGroup = picks.nodes.length + picks.edges.length === 0 && selected?.group ? selected.group : null;
@@ -1571,8 +1625,19 @@ const GraphVisualizer = () => {
                 <IconButton type="button" onClick={kick} title="Random kick (K)" aria-label="Kick">
                     <ZapIcon />
                 </IconButton>
-                <IconButton type="button" onClick={fit} title="Fit to view (F)" aria-label="Fit to view">
+                <IconButton
+                    type="button"
+                    onClick={fitAndFollow}
+                    title={
+                        followPaused
+                            ? 'Fit to view and follow the layout again (F)\nFollowing paused when you moved the view'
+                            : 'Fit to view (F)'
+                    }
+                    aria-label={followPaused ? 'Fit to view and resume following' : 'Fit to view'}
+                    style={{ position: 'relative' }}
+                >
                     <FitIcon />
+                    {followPaused && <PausedDot aria-hidden="true" />}
                 </IconButton>
                 <Divider />
                 <SpeedControl speed={speed} dim={mode === 'solving'} onChange={setSpeed} />

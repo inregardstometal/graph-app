@@ -93,6 +93,29 @@ export class FRLayout extends ForceDirectedLayout {
         this._maxCoolingExponent = val;
     }
 
+    /**
+     * Furthest a node moves in one iteration, in multiples of its natural
+     * length, `spacing · ∛mass` (Infinity: no limit). Velocity is clipped
+     * too, so the excess doesn't carry over.
+     *
+     * Moves are `step · force` and forces grow with the masses involved
+     * (repulsion with their product), so on heavily coarsened graphs, where
+     * one node can stand for hundreds, uncapped moves fling nodes many
+     * spacings per iteration and the layout thrashes instead of settling.
+     * Fruchterman and Reingold capped moves by their temperature for the
+     * same reason.
+     */
+    protected _maxDisplacement: number = Infinity;
+    get maxDisplacement() {
+        return this._maxDisplacement;
+    }
+    set maxDisplacement(val: number) {
+        if (!(val > 0)) {
+            throw new RangeError("maxDisplacement must be greater than 0");
+        }
+        this._maxDisplacement = val;
+    }
+
     /*
         STATE
     */
@@ -316,8 +339,23 @@ export class FRLayout extends ForceDirectedLayout {
     }
 
     protected updatePositions(): void {
-        for (const node of this.nodes) {
-            node.r.add(node.v.scale(this._step_size));
+        let moved = 0;
+        const limit = this._maxDisplacement * this._spacing;
+        const capped = Number.isFinite(limit);
+        for (let i = 0; i < this.nodes.length; i++) {
+            const node = this.nodes[i];
+            const v = node.v.scale(this._step_size);
+            let length = Math.sqrt(v.x * v.x + v.y * v.y);
+            if (capped) {
+                const cap = limit * Math.cbrt(this.mass[i]);
+                if (length > cap) {
+                    v.scale(cap / length);
+                    length = cap;
+                }
+            }
+            node.r.add(v);
+            moved += length;
         }
+        this.recordMove(moved);
     }
 }

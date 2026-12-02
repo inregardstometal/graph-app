@@ -176,6 +176,7 @@ export class SpringLayout extends ForceDirectedLayout {
     protected updatePositions(): void {
         const cap = this._maxDisplacement * this._spacing;
         const step = this._step;
+        let moved = 0;
         for (let i = 0; i < this.nodes.length; i++) {
             let dx = this.forceX[i] * step;
             let dy = this.forceY[i] * step;
@@ -185,6 +186,8 @@ export class SpringLayout extends ForceDirectedLayout {
                 dy *= cap / move;
             }
             this.nodes[i].r.add(new Vec2D([dx, dy]));
+            moved += Math.min(move, cap);
         }
+        this.recordMove(moved);
     }
 }

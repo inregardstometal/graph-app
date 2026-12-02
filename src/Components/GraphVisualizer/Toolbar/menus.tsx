@@ -2,7 +2,7 @@ import styled from '@emotion/styled';
 import { memo, useRef, useState } from 'react';
 import { GRAPH_FILE_EXTENSIONS, coarseningAlgorithms, type CoarseningLevel, type CoarseningOptionSpec } from 'Graph';
 import { colors, fonts } from '../../UI/theme';
-import { Button, Hint, Kbd, Select, Slider, Toggle, type ParamSpec } from '../../UI/controls';
+import { Button, Hint, Kbd, Segmented, Select, Slider, Toggle, type ParamSpec } from '../../UI/controls';
 import {
     defaultDisplayParams,
     defaultLayoutParams,
@@ -10,6 +10,7 @@ import {
     graphTypes,
     layoutSpecs,
     type DisplayParams,
+    type FollowMode,
     type GraphType,
     type LayoutParams,
 } from '../params';
@@ -428,6 +429,20 @@ interface ViewMenuProps {
     onResetSettings: () => void;
 }
 
+const followOptions: { value: FollowMode; label: string; hint: string }[] = [
+    {
+        value: 'always',
+        label: 'Always',
+        hint: 'Keep the whole graph in view on every update, even after you pan or zoom.',
+    },
+    {
+        value: 'untilMoved',
+        label: 'Until I move',
+        hint: 'Keep the graph in view while it grows and settles, until you pan or zoom yourself. Then the view is yours until the next new layout, or until you press Fit (F).',
+    },
+    { value: 'off', label: 'Off', hint: 'Only fit when a graph loads, or when you press Fit (F).' },
+];
+
 export const ViewMenu = memo(function ViewMenu({ display, onDisplayChange, onResetSettings }: ViewMenuProps) {
     const renderer = rendererOptions.find((o) => o.value === display.renderer)!;
     const slider = (key: keyof typeof displaySpecs) => (
@@ -463,12 +478,13 @@ export const ViewMenu = memo(function ViewMenu({ display, onDisplayChange, onRes
             {slider(display.autoSize ? 'sizeScale' : 'nodeSize')}
             {slider('edgeOpacity')}
             <Toggle label="Show labels" checked={display.showLabels} onChange={(showLabels) => onDisplayChange({ showLabels })} />
-            <Toggle
-                label="Follow layout"
-                hint="Keep the whole graph in view while the layout runs"
-                checked={display.autoFit}
-                onChange={(autoFit) => onDisplayChange({ autoFit })}
+            <FieldLabel>Follow layout</FieldLabel>
+            <Segmented
+                options={followOptions}
+                value={display.follow}
+                onChange={(follow) => onDisplayChange({ follow })}
             />
+            <Hint style={{ marginTop: 8 }}>{followOptions.find((o) => o.value === display.follow)!.hint}</Hint>
             <Spacer />
             <Button type="button" onClick={onResetSettings} style={{ width: '100%' }}>
                 Reset all settings

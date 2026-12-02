@@ -415,6 +415,7 @@ function ControlPanelImpl({
                                     {!spectral && (
                                         <>
                                             {layoutSlider('staleThreshold')}
+                                            {layoutSlider('moveTolerance')}
                                             {layoutSlider('stalePatience')}
                                             {layoutSlider('minIterations')}
                                         </>

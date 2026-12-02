@@ -95,6 +95,8 @@ export interface LayoutParams {
     heatingPatience: number;
 
     staleThreshold: number;
+    /** Mean move per iteration, as a share of the spacing, below which an iteration is stale */
+    moveTolerance: number;
     stalePatience: number;
     minIterations: number;
     maxIterations: number;
@@ -106,6 +108,15 @@ export interface LayoutParams {
     /** Size groups' forces by what they hold (see BaseIterativeLayout.compoundAware) */
     compoundAware: boolean;
 }
+
+/**
+ * How the camera follows the layout:
+ * - always: keep the whole graph in view on every update
+ * - untilMoved: follow until you pan or zoom yourself, then leave the view
+ *   to you until the next fresh layout (or Fit)
+ * - off: only fit when a graph loads, or on request
+ */
+export type FollowMode = 'always' | 'untilMoved' | 'off';
 
 export interface DisplayParams {
     renderer: RendererKind;
@@ -119,7 +130,7 @@ export interface DisplayParams {
     colorBy: NodeColoring;
     /** Quality cost that kick priority combines with motion */
     priorityCost: PriorityCost;
-    autoFit: boolean;
+    follow: FollowMode;
 }
 
 const fixed = (digits: number) => (v: number) => v.toFixed(digits);
@@ -281,6 +292,14 @@ export const layoutSpecs: Record<
         hint: 'An iteration is stale when energy changes by less than this fraction.',
         format: (v) => `${(v * 100).toPrecision(2)}%`,
     },
+    moveTolerance: {
+        label: 'Still threshold',
+        min: 0.0001,
+        max: 0.05,
+        log: true,
+        hint: 'An iteration is also stale when nodes move less than this fraction of the spacing on average, whatever the energy does. Catches layouts that have stopped moving while their energy still jitters (Barnes–Hut) or is still shrinking steadily.',
+        format: (v) => `${(v * 100).toPrecision(2)}%`,
+    },
     stalePatience: {
         label: 'Stale patience',
         min: 1,
@@ -383,6 +402,7 @@ export const defaultLayoutParams: LayoutParams = {
     // which noticeably improves layouts of disconnected graphs
     heatingPatience: 2,
     staleThreshold: 0.02,
+    moveTolerance: 0.002,
     stalePatience: 10,
     // FRLayout defaults to 3, which can stop a live run within a few frames
     minIterations: 300,
@@ -403,7 +423,7 @@ export const defaultDisplayParams: DisplayParams = {
     colorBy: 'degree',
     // Located crossing tangles best in tests; local stress did no better than random
     priorityCost: 'crossings',
-    autoFit: true,
+    follow: 'untilMoved',
 };
 
 const crossingsTargeting = metricTargeting(new EdgeCrossingsMetric());
@@ -427,6 +447,7 @@ export function applyLayoutParams(layout: IterativeLayout, p: LayoutParams): voi
     if (layout instanceof ForceDirectedLayout) {
         layout.minDist = p.minDist;
         layout.staleThreshold = p.staleThreshold;
+        layout.moveTolerance = p.moveTolerance;
         layout.maxStaleIterations = p.stalePatience;
         layout.minIterations = p.minIterations;
     }
@@ -482,30 +503,44 @@ const coarseningSelectors: Record<LevelCoarseningChoice, () => AutoCoarsening | 
 
 const multilevelTag = (p: LayoutParams) => `${p.mlLayout}|${p.mlCoarsening}|${p.mlCoarsestSize}`;
 
+/*
+    Convergence of the levels, tuned by laying out grids, random geometric,
+    scale-free, tree, community and Sierpiński graphs of ~1000 nodes six
+    times each: these settings took 2–3× fewer iterations than energy
+    staleness alone, at the same quality (crossings, stress).
+*/
 /** Intermediate levels only need to get close: their result is refined at the next level anyway */
 const REFINE_MAX_ITERATIONS = 400;
 const REFINE_MIN_ITERATIONS = 20;
 const REFINE_STALE_THRESHOLD = 0.05;
-
+/** Nodes moving under 1% of the spacing per iteration are close enough on a level that only seeds the next */
+const REFINE_MOVE_TOLERANCE = 0.01;
+/**
+ * The graph itself starts from prolonged positions that are already close,
+ * so it needs no long minimum run (which guards single-level layouts
+ * started from a grid against stopping before they've unfolded)
+ */
+const FINEST_MIN_ITERATIONS = 50;
 /**
  * Settings for each level's layout: coarse levels converge loosely and
  * quickly (they only seed the next level); the graph itself gets the
- * convergence settings as set
+ * convergence settings as set, except for the minimum run
  */
 function levelConfigurer(p: LayoutParams) {
     return (layout: IterativeLayout, role: LevelRole) => {
         const algorithm: Algorithm = layout instanceof BHLayout ? 'bh' : layout instanceof FRLayout ? 'fr' : 'spring';
         if (role === 'finest') {
-            applyLayoutParams(layout, { ...p, algorithm });
-            return;
+            applyLayoutParams(layout, { ...p, algorithm, minIterations: Math.min(p.minIterations, FINEST_MIN_ITERATIONS) });
+        } else {
+            applyLayoutParams(layout, {
+                ...p,
+                algorithm,
+                minIterations: Math.min(p.minIterations, REFINE_MIN_ITERATIONS),
+                maxIterations: Math.min(p.maxIterations, REFINE_MAX_ITERATIONS),
+                staleThreshold: Math.max(p.staleThreshold, REFINE_STALE_THRESHOLD),
+                moveTolerance: Math.max(p.moveTolerance, REFINE_MOVE_TOLERANCE),
+            });
         }
-        applyLayoutParams(layout, {
-            ...p,
-            algorithm,
-            minIterations: Math.min(p.minIterations, REFINE_MIN_ITERATIONS),
-            maxIterations: Math.min(p.maxIterations, REFINE_MAX_ITERATIONS),
-            staleThreshold: Math.max(p.staleThreshold, REFINE_STALE_THRESHOLD),
-        });
     };
 }
 

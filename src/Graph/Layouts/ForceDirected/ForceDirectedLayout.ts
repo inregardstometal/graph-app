@@ -6,7 +6,8 @@ import { Graph } from '../../Graphs';
  * force model shares:
  * - net force buffers, and per-node signals derived from them
  * - energy (sum of squared net forces), zero at any equilibrium
- * - convergence once energy stops changing ("staleness")
+ * - convergence once energy stops changing, or nodes stop moving
+ *   ("staleness")
  *
  * Subclasses supply the forces ({@link accumulateForces}) and the iteration
  * ({@link advance}), which typically calls {@link computeForces}, then
@@ -79,6 +80,81 @@ export abstract class ForceDirectedLayout extends BaseIterativeLayout {
         this._staleThreshold = val;
     }
 
+    /**
+     * Mean distance nodes moved in an iteration, as a share of the spacing,
+     * below which the iteration counts as stale whatever the energy did. 0
+     * turns the test off.
+     *
+     * The energy test alone misses two common ends: energy falling by a
+     * steady factor every iteration (a clean exponential convergence is
+     * never "stale"), and energy jittering by a few percent with nodes
+     * frozen in place (Barnes-Hut forces jump as nodes cross cell
+     * boundaries, however small the move). Movement settles in both. This
+     * is Yifan Hu's own criterion, Σ|Δx| < tol·K.
+     *
+     * Net movement over a window of {@link MOVE_WINDOW} iterations counts
+     * too (against the tolerance times the window), so nodes swinging back
+     * and forth in place, which move every iteration but go nowhere, settle
+     * as well.
+     */
+    protected _moveTolerance: number = 0;
+    get moveTolerance() {
+        return this._moveTolerance;
+    }
+    set moveTolerance(val: number) {
+        if (!(val >= 0)) {
+            throw new RangeError("moveTolerance cannot be negative");
+        }
+        this._moveTolerance = val;
+    }
+
+    /** Mean distance moved in the last position update, as a share of the spacing (Infinity before any) */
+    protected _lastMove = Infinity;
+    /** Mean distance moved in the last iteration, as a share of the spacing */
+    get lastMove() {
+        return this._lastMove;
+    }
+
+    /** Iterations over which net movement is measured */
+    static readonly MOVE_WINDOW = 10;
+    /** Positions at the start of the current window (x at 2i, y at 2i + 1), and updates since */
+    private windowStart: Float64Array | null = null;
+    private windowAge = 0;
+    /** Whether the last full window's net movement was within tolerance */
+    private windowStill = false;
+
+    /** Subclasses call this from their position update with the total distance moved */
+    protected recordMove(totalDistance: number): void {
+        const n = this.nodes.length;
+        this._lastMove = n ? totalDistance / n / this._spacing : 0;
+        if (this._moveTolerance <= 0 || n === 0) return;
+        const window = ForceDirectedLayout.MOVE_WINDOW;
+        if (!this.windowStart || this.windowStart.length !== 2 * n) {
+            this.windowStart = new Float64Array(2 * n);
+            this.windowAge = window;
+        }
+        const start = this.windowStart;
+        if (++this.windowAge >= window) {
+            if (this.windowAge === window) {
+                let net = 0;
+                for (let i = 0; i < n; i++) net += Math.hypot(this.nodes[i].r.x - start[2 * i], this.nodes[i].r.y - start[2 * i + 1]);
+                this.windowStill = net / n / this._spacing < this._moveTolerance * window;
+            }
+            for (let i = 0; i < n; i++) {
+                start[2 * i] = this.nodes[i].r.x;
+                start[2 * i + 1] = this.nodes[i].r.y;
+            }
+            this.windowAge = 0;
+        }
+    }
+
+    /** Forget movement history (positions jumped, or the layout restarted) */
+    private resetMoves() {
+        this._lastMove = Infinity;
+        this.windowStart = null;
+        this.windowStill = false;
+    }
+
     /** Consecutive stale iterations so far; converges past `maxStaleIterations` */
     override get staleIterations() {
         return this._stale;
@@ -130,6 +206,7 @@ export abstract class ForceDirectedLayout extends BaseIterativeLayout {
     public override wake(): void {
         super.wake();
         this._stale = 0;
+        this.resetMoves();
     }
 
     protected override resetState(): void {
@@ -137,6 +214,7 @@ export abstract class ForceDirectedLayout extends BaseIterativeLayout {
         this._energy = 0;
         this._energy_0 = 0;
         this._stale = 0;
+        this.resetMoves();
         this.hasForces = false;
         this.hasPrevForces = false;
         for (const signal of Object.values(this.signals)) signal.fill(0);
@@ -150,6 +228,7 @@ export abstract class ForceDirectedLayout extends BaseIterativeLayout {
         this._energy = other._energy;
         this._energy_0 = other._energy_0;
         this._stale = other._stale;
+        this._lastMove = other._lastMove;
         this._iteration = other._iteration;
         this._converged = other._converged;
         this._initialized = other._initialized;
@@ -230,8 +309,9 @@ export abstract class ForceDirectedLayout extends BaseIterativeLayout {
     }
 
     /**
-     * Converged once the relative change in energy has stayed below
-     * `staleThreshold` for more than `maxStaleIterations` iterations.
+     * Converged once iterations have been stale for more than
+     * `maxStaleIterations` in a row: the relative change in energy stayed
+     * below `staleThreshold`, or nodes moved less than `moveTolerance`.
      */
     protected shouldEndLayout(): boolean {
         if (
@@ -243,8 +323,9 @@ export abstract class ForceDirectedLayout extends BaseIterativeLayout {
         }
 
         const delta = Math.abs((this._energy - this._energy_0) / this._energy_0);
+        const still = this._moveTolerance > 0 && (this._lastMove < this._moveTolerance || this.windowStill);
 
-        if (delta < this._staleThreshold) {
+        if (delta < this._staleThreshold || still) {
             this._stale++;
             if (this._stale > this._maxStaleIterations) {
                 return true;

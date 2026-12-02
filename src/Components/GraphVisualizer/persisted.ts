@@ -45,6 +45,7 @@ export const displaySlot: StateSlot<DisplayParams> = slot('display', defaultDisp
     renderer: values(rendererOptions),
     colorBy: values(coloringOptions),
     priorityCost: values(priorityCostOptions),
+    follow: ['always', 'untilMoved', 'off'],
 });
 
 export const metricSettingsSlot: StateSlot<MetricSettings> = slot('metrics', defaultMetricSettings, {

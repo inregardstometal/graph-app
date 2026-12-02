@@ -62,6 +62,8 @@ export interface ViewEvents {
     onPickChange(nodes: readonly number[], edges: readonly number[]): void;
     /** A right-click, at (clientX, clientY); the browser's own menu is suppressed */
     onContextMenu(target: ContextTarget, clientX: number, clientY: number): void;
+    /** You panned or zoomed the view (not `fit`, or anything else done from code) */
+    onUserViewportChange(): void;
     onResize(): void;
 }
 

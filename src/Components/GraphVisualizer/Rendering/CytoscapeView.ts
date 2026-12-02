@@ -82,6 +82,8 @@ export class CytoscapeView implements GraphView {
             events.onDragEnd(i);
         });
         cy.on('resize', () => events.onResize());
+        // Cytoscape reports the user's own pans and zooms as such
+        cy.on('dragpan scrollzoom pinchzoom', () => events.onUserViewportChange());
 
         // Tapping a node focuses it (highlighting its neighborhood); shift-tap
         // toggles nodes and edges in the picked set instead
